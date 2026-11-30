@@ -13,6 +13,12 @@ const SUPABASE_URL = 'https://mbjgvsivtkavpvtqwhsb.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_satWtSpdLxBaJ2FgXY3GJg_co5w-3ZD';
 const SUPABASE_STORAGE_BUCKET = '01';
 const STORAGE_RLS_FIX_SQL = [
+  "CREATE TABLE IF NOT EXISTS public.supervisors (email TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'supervisor', created_at TIMESTAMPTZ DEFAULT NOW());",
+  "ALTER TABLE public.supervisors ENABLE ROW LEVEL SECURITY;",
+  'DROP POLICY IF EXISTS "Supervisor read own record" ON public.supervisors;',
+  `CREATE POLICY "Supervisor read own record" ON public.supervisors FOR SELECT TO authenticated USING (lower(email) = lower(coalesce(auth.jwt() ->> 'email', '')));`,
+  `CREATE OR REPLACE FUNCTION public.is_supervisor() RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$ SELECT EXISTS (SELECT 1 FROM public.supervisors s WHERE lower(s.email) = lower(coalesce(auth.jwt() ->> 'email', ''))); $$;`,
+  "INSERT INTO public.supervisors (email, role) VALUES ('mdroufbd11@gmail.com', 'owner') ON CONFLICT (email) DO NOTHING;",
   "INSERT INTO storage.buckets (id, name, public) VALUES ('01', '01', true) ON CONFLICT (id) DO UPDATE SET public = true;",
   'DROP POLICY IF EXISTS "Public read bucket 01" ON storage.objects;',
   'DROP POLICY IF EXISTS "Public insert bucket 01" ON storage.objects;',
@@ -23,13 +29,11 @@ const STORAGE_RLS_FIX_SQL = [
   'DROP POLICY IF EXISTS "Bucket 01 update" ON storage.objects;',
   'DROP POLICY IF EXISTS "Bucket 01 delete" ON storage.objects;',
   `CREATE POLICY "Bucket 01 select" ON storage.objects FOR SELECT TO anon, authenticated USING (bucket_id = '01');`,
-  `CREATE POLICY "Bucket 01 insert" ON storage.objects FOR INSERT TO anon, authenticated WITH CHECK (bucket_id = '01');`,
-  `CREATE POLICY "Bucket 01 update" ON storage.objects FOR UPDATE TO anon, authenticated USING (bucket_id = '01') WITH CHECK (bucket_id = '01');`,
-  `CREATE POLICY "Bucket 01 delete" ON storage.objects FOR DELETE TO anon, authenticated USING (bucket_id = '01');`,
+  `CREATE POLICY "Bucket 01 insert" ON storage.objects FOR INSERT TO authenticated WITH CHECK (bucket_id = '01' AND public.is_supervisor());`,
+  `CREATE POLICY "Bucket 01 update" ON storage.objects FOR UPDATE TO authenticated USING (bucket_id = '01' AND public.is_supervisor()) WITH CHECK (bucket_id = '01' AND public.is_supervisor());`,
+  `CREATE POLICY "Bucket 01 delete" ON storage.objects FOR DELETE TO authenticated USING (bucket_id = '01' AND public.is_supervisor());`,
   'DROP POLICY IF EXISTS "Bucket 01 read" ON storage.buckets;',
   `CREATE POLICY "Bucket 01 read" ON storage.buckets FOR SELECT TO anon, authenticated USING (id = '01');`,
-  'DROP POLICY IF EXISTS "Allow public read/write on products" ON public.products;',
-  'CREATE POLICY "Allow public read/write on products" ON public.products FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);',
   'ALTER TABLE public.products ADD COLUMN IF NOT EXISTS "Image" TEXT;',
   "NOTIFY pgrst, 'reload schema';",
 ].join('\n');
@@ -87,6 +91,305 @@ try {
 } catch (err) {
   console.warn('Supabase SDK init failed, using localStorage fallback:', err);
 }
+
+// ----------------- IN-MEMORY SUPERVISOR AUTH GUARD -----------------
+let cachedSupToken = null;
+let cachedSupUser = null;
+let cachedSupCheckedAt = 0;
+
+window.isSupervisorUser = function() {
+  return Boolean(state && state.supervisor && state.supervisor.email);
+};
+
+function clearSupervisorAuthCache() {
+  cachedSupToken = null;
+  cachedSupUser = null;
+  cachedSupCheckedAt = 0;
+  if (typeof state !== 'undefined') {
+    state.supervisor = null;
+  }
+}
+
+async function verifyUserInSupervisorsTable(user) {
+  if (!supabaseClient || !user || !user.email) return null;
+  const email = String(user.email).trim().toLowerCase();
+  if (!email) return null;
+  const { data, error } = await supabaseClient
+    .from('supervisors')
+    .select('email, role')
+    .ilike('email', email)
+    .maybeSingle();
+
+  if (error) {
+    // Do not fall back to granting access when supervisors table check fails
+    return null;
+  }
+  if (!data || !data.email) return null;
+  return {
+    id: String(user.id || ''),
+    email: String(data.email || email).trim(),
+    role: String(data.role || 'supervisor'),
+  };
+}
+
+async function refreshSupervisorSession() {
+  if (!supabaseClient || !supabaseClient.auth) {
+    clearSupervisorAuthCache();
+    if (typeof state !== 'undefined') state.authChecking = false;
+    return null;
+  }
+  try {
+    const { data, error } = await supabaseClient.auth.getSession();
+    if (error || !data || !data.session || !data.session.access_token || !data.session.user) {
+      clearSupervisorAuthCache();
+      return null;
+    }
+    const verified = await verifyUserInSupervisorsTable(data.session.user);
+    if (!verified) {
+      clearSupervisorAuthCache();
+      return null;
+    }
+    cachedSupToken = data.session.access_token;
+    cachedSupUser = verified;
+    cachedSupCheckedAt = Date.now();
+    if (typeof state !== 'undefined') state.supervisor = verified;
+    return verified;
+  } catch (err) {
+    clearSupervisorAuthCache();
+    return null;
+  } finally {
+    if (typeof state !== 'undefined') state.authChecking = false;
+  }
+}
+
+async function verifyActiveSupervisorSession() {
+  if (!supabaseClient || !supabaseClient.auth) {
+    clearSupervisorAuthCache();
+    return {
+      ok: false,
+      error: 'সুপারভাইজার অনুমোদনের জন্য Supabase Auth সংযোগ প্রয়োজন।',
+    };
+  }
+  try {
+    const { data } = await supabaseClient.auth.getSession();
+    const session = data && data.session ? data.session : null;
+    if (!session || !session.access_token || !session.user || !session.user.email) {
+      clearSupervisorAuthCache();
+      return {
+        ok: false,
+        error: 'রিড-অনলি মোড: ছবি আপলোড বা তথ্য পরিবর্তন করতে অনুগ্রহ করে সুপারভাইজার হিসেবে লগইন করুন।',
+      };
+    }
+
+    const now = Date.now();
+    if (
+      cachedSupToken === session.access_token &&
+      cachedSupUser &&
+      now - cachedSupCheckedAt < 120000
+    ) {
+      if (typeof state !== 'undefined') state.supervisor = cachedSupUser;
+      return { ok: true, user: cachedSupUser };
+    }
+
+    const verified = await verifyUserInSupervisorsTable(session.user);
+    if (!verified) {
+      clearSupervisorAuthCache();
+      return {
+        ok: false,
+        error: 'এই ইমেইলটি অনুমোদিত সুপারভাইজার তালিকায় নেই (শুধু রিড-অনলি অনুমোদিত)।',
+      };
+    }
+
+    cachedSupToken = session.access_token;
+    cachedSupUser = verified;
+    cachedSupCheckedAt = now;
+    if (typeof state !== 'undefined') state.supervisor = verified;
+    return { ok: true, user: verified };
+  } catch (err) {
+    clearSupervisorAuthCache();
+    return {
+      ok: false,
+      error: 'সুপারভাইজার সেশন যাচাই করা যায়নি। আবার লগইন করুন।',
+    };
+  }
+}
+
+async function requireSupervisorAccess() {
+  const check = await verifyActiveSupervisorSession();
+  if (!check.ok) {
+    showToast(check.error, 'error');
+    openSupervisorLoginModal();
+    updateSupervisorAuthUI();
+    return false;
+  }
+  return true;
+}
+
+function updateSupervisorAuthUI() {
+  const isSup = isSupervisorUser();
+  const isBn = !state || state.lang === 'bn';
+  const authBtn = document.getElementById('supervisor-auth-btn');
+  if (authBtn) {
+    if (isSup) {
+      authBtn.textContent = isBn ? '🛡️ সুপারভাইজার' : '🛡️ Supervisor';
+      authBtn.title = state.supervisor.email;
+      authBtn.style.backgroundColor = 'rgba(16, 185, 129, 0.16)';
+      authBtn.style.borderColor = 'rgba(16, 185, 129, 0.5)';
+      authBtn.style.color = '#34d399';
+    } else {
+      authBtn.textContent = isBn ? '🔒 লগইন' : '🔒 Login';
+      authBtn.title = isBn ? 'সুপারভাইজার লগইন' : 'Supervisor Login';
+      authBtn.style.backgroundColor = '';
+      authBtn.style.borderColor = '';
+      authBtn.style.color = '';
+    }
+  }
+  const resetBtn = document.getElementById('reset-data-btn');
+  if (resetBtn) {
+    resetBtn.style.display = isSup ? 'inline-flex' : 'none';
+  }
+  const newSaleBtn = document.getElementById('header-new-sale-btn');
+  if (newSaleBtn) {
+    if (isSup) {
+      newSaleBtn.innerHTML = `<span>+</span><span>${isBn ? 'নতুন বিক্রি' : 'New Sale'}</span>`;
+    } else {
+      newSaleBtn.innerHTML = `<span>🔒</span><span>${isBn ? 'সুপারভাইজার লগইন' : 'Supervisor Login'}</span>`;
+    }
+  }
+}
+
+window.renderSupervisorLoginModal = function() {
+  const body = document.getElementById('supervisor-login-modal-body');
+  if (!body) return;
+  const isBn = state.lang === 'bn';
+  if (isSupervisorUser()) {
+    body.innerHTML = `
+      <div style="display:flex; flex-direction:column; gap:14px;">
+        <div style="padding:14px; border-radius:12px; border:1px solid rgba(16,185,129,0.4); background:rgba(16,185,129,0.12); display:flex; align-items:center; gap:12px;">
+          <div style="width:42px; height:42px; border-radius:9999px; background:#059669; color:#fff; display:flex; align-items:center; justify-content:center; font-size:1.2rem; flex-shrink:0;">🛡️</div>
+          <div style="min-width:0;">
+            <div style="font-weight:800; color:var(--color-primary);">${isBn ? 'সুপারভাইজার সেশন সক্রিয়' : 'Supervisor Session Active'}</div>
+            <div class="font-mono" style="font-size:0.86rem; word-break:break-all;">${esc(state.supervisor.email)}</div>
+          </div>
+        </div>
+        <p style="font-size:0.86rem; color:var(--color-text-muted); margin:0;">
+          ${isBn ? 'এই ব্রাউজারে ছবি আপলোড, পণ্য/গ্রাহক এডিট, রিস্টক এবং বিক্রি এন্ট্রি করার সম্পূর্ণ অনুমোদন চালু রয়েছে।' : 'Full edit, photo upload, and sale entry access is enabled on this browser.'}
+        </p>
+        <div style="display:flex; gap:10px; justify-content:flex-end;">
+          <button type="button" class="btn btn-outline" onclick="closeSupervisorLoginModal()">${isBn ? 'বন্ধ করুন' : 'Close'}</button>
+          <button type="button" class="btn btn-primary" style="background:var(--color-danger); border-color:var(--color-danger);" onclick="handleSupervisorLogout()">🚪 ${isBn ? 'লগআউট করুন' : 'Sign Out'}</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  body.innerHTML = `
+    <form id="supervisor-login-form" onsubmit="handleSupervisorLoginSubmit(event)" style="display:flex; flex-direction:column; gap:14px;">
+      <div style="padding:10px 12px; border-radius:10px; border:1px solid rgba(245,158,11,0.35); background:rgba(245,158,11,0.1); font-size:0.84rem;">
+        ${isBn ? 'বর্তমানে অ্যাপটি <strong>রিড-অনলি</strong> অবস্থায় রয়েছে। শুধুমাত্র অনুমোদিত সুপারভাইজার লগইন করে ছবি বা তথ্য পরিবর্তন করতে পারবেন।' : 'Read-Only mode active. Sign in with an authorized supervisor account to edit or upload.'}
+      </div>
+      <div>
+        <label class="form-label">${isBn ? 'সুপারভাইজার ইমেইল *' : 'Supervisor Email *'}</label>
+        <input type="email" id="sup-login-email" class="form-control font-mono" placeholder="example@gmail.com" autocomplete="email" required ${state.isLoggingIn ? 'disabled' : ''} />
+      </div>
+      <div>
+        <label class="form-label">${isBn ? 'পাসওয়ার্ড *' : 'Password *'}</label>
+        <input type="password" id="sup-login-password" class="form-control font-mono" placeholder="••••••••" autocomplete="current-password" required ${state.isLoggingIn ? 'disabled' : ''} />
+      </div>
+      ${state.authError ? `<div style="padding:10px 12px; border-radius:10px; border:1px solid rgba(225,29,72,0.4); background:rgba(225,29,72,0.1); color:var(--color-danger); font-size:0.85rem; font-weight:700;">${esc(state.authError)}</div>` : ''}
+      <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:4px;">
+        <button type="button" class="btn btn-outline" onclick="closeSupervisorLoginModal()">${isBn ? 'বাতিল' : 'Cancel'}</button>
+        <button type="submit" class="btn btn-primary" ${state.isLoggingIn ? 'disabled' : ''}>
+          ${state.isLoggingIn ? (isBn ? '⏳ যাচাই হচ্ছে...' : 'Signing in...') : (isBn ? '🔓 লগইন করুন' : 'Sign In')}
+        </button>
+      </div>
+    </form>
+  `;
+};
+
+window.openSupervisorLoginModal = function() {
+  state.authError = '';
+  const overlay = document.getElementById('supervisor-login-modal-overlay');
+  if (!overlay) return;
+  renderSupervisorLoginModal();
+  overlay.classList.add('active');
+};
+
+window.closeSupervisorLoginModal = function() {
+  document.getElementById('supervisor-login-modal-overlay')?.classList.remove('active');
+  state.authError = '';
+};
+
+window.handleSupervisorLoginSubmit = async function(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  if (state.isLoggingIn) return;
+  const email = (document.getElementById('sup-login-email')?.value || '').trim().toLowerCase();
+  const password = document.getElementById('sup-login-password')?.value || '';
+  if (!email || !password) {
+    state.authError = 'ইমেইল এবং পাসওয়ার্ড দিন।';
+    renderSupervisorLoginModal();
+    return;
+  }
+  if (!supabaseClient || !supabaseClient.auth) {
+    state.authError = 'Supabase Auth সংযুক্ত নয়।';
+    renderSupervisorLoginModal();
+    return;
+  }
+
+  state.isLoggingIn = true;
+  state.authError = '';
+  renderSupervisorLoginModal();
+
+  try {
+    const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
+    if (error || !data || !data.session || !data.user) {
+      const msg = (error && error.message) || '';
+      state.authError = msg.toLowerCase().includes('invalid login')
+        ? 'ইমেইল বা পাসওয়ার্ড সঠিক নয়।'
+        : (msg || 'লগইন ব্যর্থ হয়েছে।');
+      return;
+    }
+
+    const verified = await verifyUserInSupervisorsTable(data.user);
+    if (!verified) {
+      await supabaseClient.auth.signOut().catch(() => {});
+      clearSupervisorAuthCache();
+      state.authError = 'এই ইমেইলটি সুপারভাইজার হিসেবে অনুমোদিত নয়। শুধুমাত্র অনুমোদিত মালিক/সুপারভাইজার এডিট করতে পারবেন।';
+      return;
+    }
+
+    cachedSupToken = data.session.access_token;
+    cachedSupUser = verified;
+    cachedSupCheckedAt = Date.now();
+    state.supervisor = verified;
+    closeSupervisorLoginModal();
+    showToast(`সুপারভাইজার লগইন সফল (${verified.email})!`, 'success');
+    render();
+  } catch (err) {
+    state.authError = (err && err.message) || 'লগইন করতে সমস্যা হয়েছে।';
+  } finally {
+    state.isLoggingIn = false;
+    if (document.getElementById('supervisor-login-modal-overlay')?.classList.contains('active')) {
+      renderSupervisorLoginModal();
+    }
+    updateSupervisorAuthUI();
+  }
+};
+
+window.handleSupervisorLogout = async function() {
+  if (supabaseClient && supabaseClient.auth) {
+    try { await supabaseClient.auth.signOut(); } catch (e) {}
+  }
+  clearSupervisorAuthCache();
+  state.showAddCustomerForm = false;
+  state.cart = [];
+  closeProductModal();
+  closeCustomerSettingsModal();
+  closeSupervisorLoginModal();
+  showToast(state.lang === 'bn' ? 'সুপারভাইজার লগআউট সম্পন্ন — এখন রিড-অনলি মোড।' : 'Signed out — Read-Only mode active.', 'info');
+  render();
+};
 
 const STORAGE_KEYS = {
   PRODUCTS: 'standalone_agri_products',
@@ -354,6 +657,10 @@ const state = {
   customersSyncError: '',
   storageRlsBlocked: false,
   storageRlsDismissed: false,
+  supervisor: null,
+  authChecking: true,
+  isLoggingIn: false,
+  authError: '',
 };
 
 // ----------------- THEME, TYPOGRAPHY & TOAST -----------------
@@ -695,6 +1002,8 @@ function formatCustomerDbError(err, actionLabel) {
 }
 
 async function insertCustomerToDb(cust) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return { ok: false, error: authCheck.error };
   if (!supabaseClient) return { ok: false, error: 'Supabase ক্লায়েন্ট সংযুক্ত নয়।' };
   let payload = buildAdaptiveCustomerPayload(cust, true);
   const triedKeys = new Set(Object.keys(payload));
@@ -759,6 +1068,8 @@ async function insertCustomerToDb(cust) {
 }
 
 async function updateCustomerInDb(cust, previousName) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return { ok: false, error: authCheck.error };
   if (!supabaseClient) return { ok: false, error: 'Supabase ক্লায়েন্ট সংযুক্ত নয়।' };
   let payload = buildAdaptiveCustomerPayload(cust, false);
   const triedKeys = new Set(Object.keys(payload));
@@ -822,6 +1133,7 @@ window.loadState = async function() {
 
   state.isLoading = true;
   render();
+  await refreshSupervisorSession();
 
   const savedCust = loadJsonStorage(STORAGE_KEYS.CUSTOMERS, null);
   const cachedCustomers = Array.isArray(savedCust) && savedCust.length > 0 ? savedCust : JSON.parse(JSON.stringify(INITIAL_REGULAR_CUSTOMERS));
@@ -960,6 +1272,8 @@ function getProductByTitle(title) {
 }
 
 async function saveProductToDb(product) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return { ok: false, error: authCheck.error };
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (!supabaseClient) return { ok: false, error: 'Offline mode' };
 
@@ -1090,6 +1404,8 @@ async function saveProductToDb(product) {
 }
 
 async function updateProductImageInDb(prodId, imageUrl, fallbackProd) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return { ok: false, error: authCheck.error };
   const safeProdId = toSafeIntId(prodId, 0);
   if (safeProdId <= 0) {
     return { ok: false, error: 'পণ্যের ID সঠিক সংখ্যা (bigint) নয়।' };
@@ -1140,6 +1456,8 @@ async function updateProductImageInDb(prodId, imageUrl, fallbackProd) {
 }
 
 async function updateCustomerSalesImageInDb(customerName, imageUrl) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return { ok: false, error: authCheck.error };
   const cleanName = String(customerName || '').trim();
   const cleanUrl = normalizeImageUrl(imageUrl) || null;
   state.sales = (state.sales || []).map((s) =>
@@ -1157,6 +1475,8 @@ async function updateCustomerSalesImageInDb(customerName, imageUrl) {
 }
 
 async function updateProductStockInDb(prodId, newStock) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return { ok: false, error: authCheck.error };
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (!supabaseClient) return { ok: false };
   const safeProdId = toSafeIntId(prodId, 0);
@@ -1176,6 +1496,8 @@ async function updateProductStockInDb(prodId, newStock) {
 }
 
 async function deleteProductFromDb(prodId) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return;
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (!supabaseClient) return;
   const safeProdId = toSafeIntId(prodId, 0);
@@ -1213,6 +1535,8 @@ async function resolveNextFallbackSaleId() {
 }
 
 async function insertSaleToDb(saleRecord) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return { ok: false, error: authCheck.error };
   if (!supabaseClient) {
     saveJsonStorage(STORAGE_KEYS.SALES, [saleRecord, ...state.sales]);
     return { ok: true, localOnly: true, sale: saleRecord };
@@ -1323,6 +1647,8 @@ async function insertSaleToDb(saleRecord) {
 }
 
 async function deleteSaleFromDb(saleId) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return;
   saveJsonStorage(STORAGE_KEYS.SALES, state.sales);
   if (!supabaseClient) return;
   try { await supabaseClient.from('sales').delete().eq('id', saleId); } catch (e) {}
@@ -1399,6 +1725,10 @@ async function verifyPublicUrlAccessible(publicUrl) {
 }
 
 async function uploadImageToSupabaseStorage(file, folder, recordKey) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) {
+    return { ok: false, error: authCheck.error };
+  }
   if (!file) {
     return { ok: false, error: 'কোনো ছবি ফাইল নির্বাচন করা হয়নি।' };
   }
@@ -1657,6 +1987,15 @@ window.dismissStorageRlsBanner = function() {
 function renderSyncNoticeBanner() {
   const isBn = state.lang === 'bn';
   let html = '';
+  if (!state.authChecking && !isSupervisorUser()) {
+    html += `<div class="sync-banner" style="background:rgba(245,158,11,0.1); border-color:rgba(245,158,11,0.45);">
+      <div style="flex:1; min-width:220px;">
+        <strong>🔒 ${isBn ? 'রিড-অনলি ভিউ (Read-Only):' : 'Read-Only View:'}</strong>
+        <span>${isBn ? 'আপনি সকল পণ্য, গ্রাহক ও বিক্রয় রিপোর্ট দেখতে পারবেন। ছবি আপলোড বা তথ্য পরিবর্তন করতে সুপারভাইজার লগইন প্রয়োজন।' : 'You can view all products, customers, and sales reports. Supervisor login is required to upload photos or edit records.'}</span>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" onclick="openSupervisorLoginModal()">🛡️ ${isBn ? 'সুপারভাইজার লগইন' : 'Supervisor Login'}</button>
+    </div>`;
+  }
   if (state.syncMode === 'local' && state.syncMessage) {
     html += `<div class="sync-banner">
       <div><strong>${isBn ? 'লোকাল ব্যাকআপ মোড:' : 'Local Backup Mode:'}</strong> <span>${esc(state.syncMessage)}</span></div>
@@ -1687,6 +2026,7 @@ window.render = function() {
 
   applyTheme(state.theme, false);
   applyTypographySettings(state.typography);
+  updateSupervisorAuthUI();
   updateFooterSyncStatus();
 
   const main = document.getElementById('app-main-content');
@@ -1710,13 +2050,14 @@ function renderCustomerGridHtml() {
   if (filtered.length === 0) {
     return `<div style="grid-column:1/-1; text-align:center; padding:18px; color:var(--color-text-subtle);">${isBn ? 'কোনো গ্রাহক পাওয়া যায়নি' : 'No matching customers'}</div>`;
   }
+  const canEdit = isSupervisorUser();
   return filtered.map((c) => {
     const isSelected = state.selectedCustomerId === c.id && state.posCustomerName === c.name;
     return `<div class="customer-card ${isSelected ? 'selected' : ''}" onclick="selectRegularCustomer('${esc(c.id)}')" title="${esc(c.name)}${c.shopName ? ' — ' + esc(c.shopName) : ''}">
       <div class="customer-avatar-ring">
         ${renderAvatarSvg(c)}
         ${isSelected ? '<span class="customer-check-badge">✓</span>' : ''}
-        <span class="customer-edit-badge" title="${isBn ? 'ছবি পরিবর্তন' : 'Edit Photo'}" onclick="event.stopPropagation(); openCustomerSettingsModal('${esc(c.id)}')">📷</span>
+        ${canEdit ? `<span class="customer-edit-badge" title="${isBn ? 'ছবি পরিবর্তন' : 'Edit Photo'}" onclick="event.stopPropagation(); openCustomerSettingsModal('${esc(c.id)}')">📷</span>` : ''}
       </div>
       <div class="customer-name-text">${esc(c.name)}</div>
     </div>`;
@@ -1725,6 +2066,7 @@ function renderCustomerGridHtml() {
 
 function renderPosProductGridHtml() {
   const isBn = state.lang === 'bn';
+  const canEdit = isSupervisorUser();
   const available = state.products.filter((p) => p.stock > 0 && p.sell_price > 0);
   const q = state.posProductSearch.trim().toLowerCase();
   const filtered = available.filter((p) => {
@@ -1736,7 +2078,7 @@ function renderPosProductGridHtml() {
   if (state.products.length === 0) {
     return `<div style="grid-column:1/-1; text-align:center; padding:24px;">
       <p style="margin-bottom:10px; color:var(--color-text-muted);">${isBn ? 'ডাটাবেজে কোনো পণ্য পাওয়া যায়নি।' : 'No products in database.'}</p>
-      <button type="button" class="btn btn-primary btn-sm" onclick="seedDefaultProductsToSupabase()">📦 ${isBn ? 'প্রাথমিক ২৯টি পণ্য যোগ করুন' : 'Seed 29 Default Products'}</button>
+      ${canEdit ? `<button type="button" class="btn btn-primary btn-sm" onclick="seedDefaultProductsToSupabase()">📦 ${isBn ? 'প্রাথমিক ২৯টি পণ্য যোগ করুন' : 'Seed 29 Default Products'}</button>` : ''}
     </div>`;
   }
   if (filtered.length === 0) {
@@ -1826,12 +2168,14 @@ function renderDashboard(container) {
               <div class="pos-step-title"><span class="step-badge">১</span><span>${isBn ? 'নিয়মিত গ্রাহক নির্বাচন করুন' : 'Select Regular Customer'}</span></div>
               <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
                 <input type="text" class="form-control" style="width:160px; padding:7px 12px; font-size:0.9rem;" placeholder="${isBn ? 'গ্রাহক খুঁজুন...' : 'Search...'}" value="${esc(state.customerSearchTerm)}" oninput="handleCustomerSearch(this.value)" />
-                <button type="button" class="btn btn-outline btn-sm" onclick="openCustomerSettingsModal()">📷 ${isBn ? 'ছবি ও প্রোফাইল' : 'Photos'}</button>
-                <button type="button" class="btn btn-outline btn-sm" onclick="toggleAddCustomerForm()">${state.showAddCustomerForm ? '✕ ' + (isBn ? 'বন্ধ' : 'Close') : '+ ' + (isBn ? 'নতুন গ্রাহক' : 'Add')}</button>
+                ${isSupervisorUser() ? `
+                  <button type="button" class="btn btn-outline btn-sm" onclick="openCustomerSettingsModal()">📷 ${isBn ? 'ছবি ও প্রোফাইল' : 'Photos'}</button>
+                  <button type="button" class="btn btn-outline btn-sm" onclick="toggleAddCustomerForm()">${state.showAddCustomerForm ? '✕ ' + (isBn ? 'বন্ধ' : 'Close') : '+ ' + (isBn ? 'নতুন গ্রাহক' : 'Add')}</button>
+                ` : ''}
               </div>
             </div>
 
-            ${state.showAddCustomerForm ? `
+            ${(isSupervisorUser() && state.showAddCustomerForm) ? `
               <div style="padding:14px; border:1px solid var(--color-primary-border); background:var(--color-primary-light); border-radius:12px; margin-bottom:14px;">
                 <div class="grid-3 form-group">
                   <input type="text" id="new-cust-name" class="form-control" placeholder="${isBn ? 'গ্রাহকের নাম *' : 'Name *'}" />
@@ -1855,8 +2199,8 @@ function renderDashboard(container) {
             <div id="selected-customer-banner-wrap">${renderSelectedCustomerBannerHtml()}</div>
 
             <div class="grid-2 form-group">
-              <div><label class="form-label">${isBn ? 'কাস্টমারের নাম' : 'Customer Name'} *</label><input type="text" id="pos-customer-name" class="form-control" style="font-weight:700" value="${esc(state.posCustomerName)}" oninput="state.posCustomerName=this.value; updateSelectedCustomerBanner();" required /></div>
-              <div><label class="form-label">${isBn ? 'মোবাইল নম্বর (ঐচ্ছিক)' : 'Phone Number'}</label><input type="text" id="pos-customer-phone" class="form-control font-mono" style="font-weight:700" value="${esc(state.posCustomerPhone)}" oninput="state.posCustomerPhone=this.value; updateSelectedCustomerBanner();" placeholder="017xxxxxxxx" /></div>
+              <div><label class="form-label">${isBn ? 'কাস্টমারের নাম' : 'Customer Name'} *</label><input type="text" id="pos-customer-name" class="form-control" style="font-weight:700" value="${esc(state.posCustomerName)}" ${isSupervisorUser() ? '' : 'disabled'} oninput="state.posCustomerName=this.value; updateSelectedCustomerBanner();" required /></div>
+              <div><label class="form-label">${isBn ? 'মোবাইল নম্বর (ঐচ্ছিক)' : 'Phone Number'}</label><input type="text" id="pos-customer-phone" class="form-control font-mono" style="font-weight:700" value="${esc(state.posCustomerPhone)}" ${isSupervisorUser() ? '' : 'disabled'} oninput="state.posCustomerPhone=this.value; updateSelectedCustomerBanner();" placeholder="017xxxxxxxx" /></div>
             </div>
 
             <div style="border-top:1px solid var(--color-border); padding-top:20px; margin-top:20px;">
@@ -1873,7 +2217,7 @@ function renderDashboard(container) {
             <div style="border-top:1px solid var(--color-border); padding-top:20px; margin-top:14px;">
               <div class="pos-step-header">
                 <div class="pos-step-title"><span class="step-badge" style="background:#d97706">৩</span><span>${isBn ? 'সক্রিয় কার্ট ও পরিমাণ (+/-)' : 'Active Cart & Quantity (+/-)'}</span></div>
-                <button type="button" id="clear-cart-btn" class="btn btn-outline btn-sm" style="color:var(--color-danger); display:${state.cart.length > 0 ? 'inline-flex' : 'none'};" onclick="clearPosCart()">🗑️ ${isBn ? 'কার্ট খালি করুন' : 'Clear Cart'}</button>
+                <button type="button" id="clear-cart-btn" class="btn btn-outline btn-sm" style="color:var(--color-danger); display:${(isSupervisorUser() && state.cart.length > 0) ? 'inline-flex' : 'none'};" onclick="clearPosCart()">🗑️ ${isBn ? 'কার্ট খালি করুন' : 'Clear Cart'}</button>
               </div>
               <div id="pos-cart-container"></div>
             </div>
@@ -1883,17 +2227,23 @@ function renderDashboard(container) {
               <div class="grid-3 form-group">
                 <div>
                   <label class="form-label">${isBn ? 'পেমেন্ট মাধ্যম' : 'Payment Method'}</label>
-                  <select id="pos-payment-method" class="form-control" onchange="state.posPaymentMethod=this.value; updatePosCalculations()">
+                  <select id="pos-payment-method" class="form-control" ${isSupervisorUser() ? '' : 'disabled'} onchange="state.posPaymentMethod=this.value; updatePosCalculations()">
                     ${['ক্যাশ (Cash)', 'বিকাশ (bKash)', 'নগদ (Nagad)', 'ব্যাংক (Bank)', 'বাকি (Due)'].map((pm) => `<option value="${pm}" ${state.posPaymentMethod === pm ? 'selected' : ''}>${pm}</option>`).join('')}
                   </select>
                 </div>
-                <div><label class="form-label">${isBn ? 'ছাড় / ডিসকাউন্ট (৳)' : 'Discount (৳)'}</label><input type="number" id="pos-discount" class="form-control font-mono" value="${state.posDiscount || ''}" placeholder="0" min="0" oninput="state.posDiscount=parseFloat(this.value)||0; updatePosCalculations()" /></div>
-                <div><label class="form-label">${isBn ? 'পরিশোধিত টাকা (৳)' : 'Paid Amount (৳)'}</label><input type="number" id="pos-paid" class="form-control font-mono" value="${esc(state.posPaidAmount)}" placeholder="${isBn ? 'পূর্ণ টাকা' : 'Full amount'}" oninput="state.posPaidAmount=this.value; updatePosCalculations()" /></div>
+                <div><label class="form-label">${isBn ? 'ছাড় / ডিসকাউন্ট (৳)' : 'Discount (৳)'}</label><input type="number" id="pos-discount" class="form-control font-mono" value="${state.posDiscount || ''}" ${isSupervisorUser() ? '' : 'disabled'} placeholder="0" min="0" oninput="state.posDiscount=parseFloat(this.value)||0; updatePosCalculations()" /></div>
+                <div><label class="form-label">${isBn ? 'পরিশোধিত টাকা (৳)' : 'Paid Amount (৳)'}</label><input type="number" id="pos-paid" class="form-control font-mono" value="${esc(state.posPaidAmount)}" ${isSupervisorUser() ? '' : 'disabled'} placeholder="${isBn ? 'পূর্ণ টাকা' : 'Full amount'}" oninput="state.posPaidAmount=this.value; updatePosCalculations()" /></div>
               </div>
-              <div class="form-group"><label class="form-label">${isBn ? 'চালানের নোট (ঐচ্ছিক)' : 'Note'}</label><input type="text" id="pos-note" class="form-control" value="${esc(state.posNote)}" oninput="state.posNote=this.value" placeholder="${isBn ? 'যেমন: আড়তে ডেলিভারি দেওয়া হয়েছে' : 'Delivery note...'}" /></div>
-              <button type="submit" class="btn btn-primary" style="width:100%; padding:15px; font-size:1.1rem; font-weight:800;" ${state.isSubmitting ? 'disabled' : ''}>
-                <span>✓</span><span>${isBn ? 'বিক্রি নিশ্চিত করুন ও মেমো তৈরি করুন' : 'Confirm Sale & Generate Memo'}</span>
-              </button>
+              <div class="form-group"><label class="form-label">${isBn ? 'চালানের নোট (ঐচ্ছিক)' : 'Note'}</label><input type="text" id="pos-note" class="form-control" value="${esc(state.posNote)}" ${isSupervisorUser() ? '' : 'disabled'} oninput="state.posNote=this.value" placeholder="${isBn ? 'যেমন: আড়তে ডেলিভারি দেওয়া হয়েছে' : 'Delivery note...'}" /></div>
+              ${isSupervisorUser() ? `
+                <button type="submit" class="btn btn-primary" style="width:100%; padding:15px; font-size:1.1rem; font-weight:800;" ${state.isSubmitting ? 'disabled' : ''}>
+                  <span>✓</span><span>${isBn ? 'বিক্রি নিশ্চিত করুন ও মেমো তৈরি করুন' : 'Confirm Sale & Generate Memo'}</span>
+                </button>
+              ` : `
+                <button type="button" class="btn btn-outline" style="width:100%; padding:15px; font-size:1.02rem; font-weight:800; border-color:rgba(245,158,11,0.5); color:#d97706;" onclick="openSupervisorLoginModal()">
+                  <span>🔒</span><span>${isBn ? 'বিক্রি এন্ট্রি করতে সুপারভাইজার লগইন করুন' : 'Supervisor Login Required to Record Sale'}</span>
+                </button>
+              `}
             </div>
           </form>
         </div>
@@ -1961,6 +2311,7 @@ function renderSelectedCustomerBannerHtml() {
   const cust = (state.customers || []).find((c) => c.id === state.selectedCustomerId) || (state.customers || []).find((c) => c.name === cName);
   const phone = state.posCustomerPhone || (cust && cust.phone) || '';
   const isBusy = state.uploadingCustomerId && cust && state.uploadingCustomerId === cust.id;
+  const canEdit = isSupervisorUser();
   return `<div class="selected-customer-banner">
     <div class="selected-customer-banner-left">
       ${renderAvatarSvg(cust, 44, cName)}
@@ -1969,10 +2320,10 @@ function renderSelectedCustomerBannerHtml() {
         <div class="font-mono" style="font-size:0.82rem; color:var(--color-text-muted);">${phone ? esc(phone) : (isBn ? 'নির্বাচিত গ্রাহক' : 'Selected customer')}</div>
       </div>
     </div>
-    <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+    ${canEdit ? `<label class="btn btn-outline btn-sm" style="cursor:pointer;">
       📷 ${isBusy ? (isBn ? 'আপলোড হচ্ছে...' : 'Uploading...') : (isBn ? 'ছবি আপলোড' : 'Upload Photo')}
       <input type="file" accept="image/*" style="display:none" onchange="uploadSelectedBannerCustomerPhoto(this)" />
-    </label>
+    </label>` : ''}
   </div>`;
 }
 
@@ -1988,13 +2339,15 @@ window.handleCustomerSearch = function(val) {
   if (grid) grid.innerHTML = renderCustomerGridHtml();
 };
 
-window.toggleAddCustomerForm = function() {
+window.toggleAddCustomerForm = async function() {
+  if (!(await requireSupervisorAccess())) return;
   state.showAddCustomerForm = !state.showAddCustomerForm;
   state.newCustomerPhotoUrl = '';
   render();
 };
 
 window.handleNewCustomerPhotoUpload = async function(inputEl) {
+  if (!(await requireSupervisorAccess())) { if (inputEl) inputEl.value = ''; return; }
   const file = inputEl.files && inputEl.files[0];
   if (!file) return;
   state.newCustomerUploading = true;
@@ -2013,6 +2366,7 @@ window.handleNewCustomerPhotoUpload = async function(inputEl) {
 };
 
 window.uploadSelectedBannerCustomerPhoto = async function(inputEl) {
+  if (!(await requireSupervisorAccess())) { if (inputEl) inputEl.value = ''; return; }
   const file = inputEl.files && inputEl.files[0];
   if (!file) return;
   const cName = (state.posCustomerName || '').trim();
@@ -2056,6 +2410,7 @@ window.uploadSelectedBannerCustomerPhoto = async function(inputEl) {
 };
 
 window.saveNewCustomer = async function() {
+  if (!(await requireSupervisorAccess())) return;
   if (state.isSavingCustomer) return;
   const name = (document.getElementById('new-cust-name')?.value || '').trim();
   const shop = (document.getElementById('new-cust-shop')?.value || '').trim();
@@ -2139,7 +2494,8 @@ function syncPosGridAndCartUI() {
 }
 
 // Toggle Cart Logic: 1st click adds, 2nd click removes completely
-window.toggleProductInCart = function(prodId) {
+window.toggleProductInCart = async function(prodId) {
+  if (!(await requireSupervisorAccess())) return;
   const prod = state.products.find((p) => p.id === prodId);
   if (!prod || prod.stock <= 0) return;
   const idx = state.cart.findIndex((item) => item.productId === prodId);
@@ -2150,6 +2506,7 @@ window.toggleProductInCart = function(prodId) {
 window.addToCart = window.toggleProductInCart;
 
 window.adjustCartQty = function(prodId, delta) {
+  if (!isSupervisorUser()) { requireSupervisorAccess(); return; }
   const prod = state.products.find((p) => p.id === prodId);
   const item = state.cart.find((c) => c.productId === prodId);
   if (!prod || !item) return;
@@ -2158,6 +2515,7 @@ window.adjustCartQty = function(prodId, delta) {
 };
 
 window.setCartQtyDirect = function(prodId, rawVal) {
+  if (!isSupervisorUser()) { requireSupervisorAccess(); return; }
   const prod = state.products.find((p) => p.id === prodId);
   const item = state.cart.find((c) => c.productId === prodId);
   if (!prod || !item) return;
@@ -2169,6 +2527,7 @@ window.setCartQtyDirect = function(prodId, rawVal) {
 };
 
 window.setCartRateDirect = function(prodId, rawVal) {
+  if (!isSupervisorUser()) { requireSupervisorAccess(); return; }
   const item = state.cart.find((c) => c.productId === prodId);
   if (!item) return;
   const parsed = parseFloat(rawVal);
@@ -2177,11 +2536,13 @@ window.setCartRateDirect = function(prodId, rawVal) {
 };
 
 window.removeFromCart = function(prodId) {
+  if (!isSupervisorUser()) { requireSupervisorAccess(); return; }
   state.cart = state.cart.filter((c) => c.productId !== prodId);
   syncPosGridAndCartUI();
 };
 
 window.clearPosCart = function() {
+  if (!isSupervisorUser()) { requireSupervisorAccess(); return; }
   state.cart = [];
   state.posDiscount = 0;
   state.posPaidAmount = '';
@@ -2305,14 +2666,21 @@ window.updatePosCalculations = function() {
       <div class="font-mono" style="font-size:1.35rem; font-weight:800; color:var(--color-primary)">${formatTaka(profit)}</div>
     </div>
     ${due > 0 ? `<div class="due-warning-box"><span style="font-weight:800;">${isBn ? 'বাকি থাকবে (Due):' : 'Due:'}</span><span class="font-mono" style="font-weight:800; color:var(--color-warning)">${formatTaka(due)}</span></div>` : ''}
-    <button type="button" class="btn btn-primary" style="width:100%; margin-top:14px; padding:12px; font-weight:800;" ${state.cart.length === 0 || state.isSubmitting ? 'disabled' : ''} onclick="handlePosSubmit()">
-      ✓ ${isBn ? 'বিক্রি নিশ্চিত করুন ও মেমো' : 'Confirm Sale & Memo'}
-    </button>
+    ${isSupervisorUser() ? `
+      <button type="button" class="btn btn-primary" style="width:100%; margin-top:14px; padding:12px; font-weight:800;" ${state.cart.length === 0 || state.isSubmitting ? 'disabled' : ''} onclick="handlePosSubmit()">
+        ✓ ${isBn ? 'বিক্রি নিশ্চিত করুন ও মেমো' : 'Confirm Sale & Memo'}
+      </button>
+    ` : `
+      <button type="button" class="btn btn-outline" style="width:100%; margin-top:14px; padding:12px; font-weight:800; border-color:rgba(245,158,11,0.5); color:#d97706;" onclick="openSupervisorLoginModal()">
+        🔒 ${isBn ? 'বিক্রি করতে লগইন করুন' : 'Login to Checkout'}
+      </button>
+    `}
   `;
 };
 
 window.handlePosSubmit = async function(e) {
   if (e && e.preventDefault) e.preventDefault();
+  if (!(await requireSupervisorAccess())) return;
   if (state.isSubmitting) return;
   const isBn = state.lang === 'bn';
   const customerName = (document.getElementById('pos-customer-name')?.value || state.posCustomerName || '').trim();
@@ -2451,7 +2819,7 @@ function renderProducts(container) {
         <input type="text" class="form-control" style="max-width:320px;" placeholder="${isBn ? 'পণ্যের নাম বা সাইজ খুঁজুন...' : 'Search product...'}" value="${esc(state.productSearchTerm)}" oninput="state.productSearchTerm=this.value; renderProductsTableOnly()" />
         <div style="display:flex; gap:8px;">
           <button type="button" class="btn btn-outline" onclick="exportProductsCSV()">📥 ${isBn ? 'CSV ডাউনলোড' : 'Export CSV'}</button>
-          <button type="button" class="btn btn-primary" onclick="showProductModal(null)">+ ${isBn ? 'নতুন পণ্য' : 'Add Product'}</button>
+          ${isSupervisorUser() ? `<button type="button" class="btn btn-primary" onclick="showProductModal(null)">+ ${isBn ? 'নতুন পণ্য' : 'Add Product'}</button>` : ''}
         </div>
       </div>
       <div style="padding:12px 20px; border-bottom:1px solid var(--color-border); display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px;">
@@ -2469,6 +2837,7 @@ function renderProducts(container) {
 
 function buildProductsTableHtml(filtered) {
   const isBn = state.lang === 'bn';
+  const canEdit = isSupervisorUser();
   return `<table class="data-table"><thead><tr><th class="text-center">ID</th><th>${isBn ? 'পণ্যের ছবি ও নাম' : 'Product'}</th><th>${isBn ? 'ক্যাটাগরি' : 'Category'}</th><th class="text-right">${isBn ? 'ক্রয়' : 'Buy'}</th><th class="text-right">${isBn ? 'বিক্রয়' : 'Sell'}</th><th class="text-center">${isBn ? 'স্টক' : 'Stock'}</th><th class="text-center">${isBn ? 'স্ট্যাটাস' : 'Status'}</th><th class="text-right">${isBn ? 'অ্যাকশন' : 'Actions'}</th></tr></thead><tbody>
     ${filtered.length === 0 ? `<tr><td colspan="8" style="text-align:center; padding:28px; color:var(--color-text-muted);">${isBn ? 'কোনো পণ্য পাওয়া যায়নি' : 'No products found'}</td></tr>` : filtered.map((p) => {
       const isZero = p.stock === 0;
@@ -2480,7 +2849,7 @@ function buildProductsTableHtml(filtered) {
           <div class="product-name-flex">
             <div class="prod-photo-wrap">
               ${renderProductThumbHtml(p, 'thumb-md')}
-              <label class="prod-row-upload-btn" title="${isBn ? 'ছবি আপলোড (Bucket 01)' : 'Upload Photo'}">${isUploading ? '⏳' : '📷'}<input type="file" accept="image/*" style="display:none" ${isUploading ? 'disabled' : ''} onchange="uploadQuickProductPhoto(${p.id}, this)" /></label>
+              ${canEdit ? `<label class="prod-row-upload-btn" title="${isBn ? 'ছবি আপলোড (Bucket 01)' : 'Upload Photo'}">${isUploading ? '⏳' : '📷'}<input type="file" accept="image/*" style="display:none" ${isUploading ? 'disabled' : ''} onchange="uploadQuickProductPhoto(${p.id}, this)" /></label>` : ''}
             </div>
             <span style="font-weight:700">${esc(cleanProductTitle(p.name))}</span>
           </div>
@@ -2490,18 +2859,19 @@ function buildProductsTableHtml(filtered) {
         <td class="text-right font-mono" style="font-weight:700">৳${p.sell_price}</td>
         <td class="text-center font-mono" style="font-weight:800">${p.stock} ${esc(p.unit)}</td>
         <td class="text-center">${isZero ? `<span class="status-pill status-out-stock">${isBn ? 'স্টক শেষ' : 'Out'}</span>` : isLow ? `<span class="status-pill status-low-stock">${isBn ? 'কম স্টক' : 'Low'}</span>` : `<span class="status-pill status-in-stock">${isBn ? 'উপলব্ধ' : 'In Stock'}</span>`}</td>
-        <td class="text-right"><div style="display:inline-flex; gap:6px;">
+        <td class="text-right">${canEdit ? `<div style="display:inline-flex; gap:6px;">
           <button type="button" class="btn btn-outline btn-sm" onclick="quickRestockItem(${p.id}, 20)">+20</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="quickRestockItem(${p.id}, 50)">+50</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="showProductModal(${p.id})">✏️</button>
           <button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger)" onclick="deleteProductItem(${p.id})">🗑️</button>
-        </div></td>
+        </div>` : `<button type="button" class="btn btn-outline btn-sm" onclick="openSupervisorLoginModal()">🔒 ${isBn ? 'রিড-অনলি' : 'Read-Only'}</button>`}</td>
       </tr>`;
     }).join('')}
   </tbody></table>`;
 }
 
 window.uploadQuickProductPhoto = async function(prodId, inputEl) {
+  if (!(await requireSupervisorAccess())) { if (inputEl) inputEl.value = ''; return; }
   const file = inputEl.files && inputEl.files[0];
   if (!file) return;
   const prod = state.products.find((p) => p.id === prodId);
@@ -2539,15 +2909,23 @@ window.renderProductsTableOnly = function() {
 };
 
 window.quickRestockItem = async function(prodId, qty) {
+  if (!(await requireSupervisorAccess())) return;
   const prod = state.products.find((p) => p.id === prodId);
   if (!prod) return;
   prod.stock += qty;
-  await updateProductStockInDb(prod.id, prod.stock);
+  const dbRes = await updateProductStockInDb(prod.id, prod.stock);
+  if (dbRes && !dbRes.ok) {
+    prod.stock = Math.max(0, prod.stock - qty);
+    showToast(dbRes.error || 'স্টক আপডেট ব্যর্থ হয়েছে!', 'error');
+    render();
+    return;
+  }
   showToast(`${cleanProductTitle(prod.name)} +${qty} ${prod.unit}`, 'success');
   render();
 };
 
 window.deleteProductItem = async function(prodId) {
+  if (!(await requireSupervisorAccess())) return;
   const prod = state.products.find((p) => p.id === prodId);
   if (!prod) return;
   state.products = state.products.filter((p) => p.id !== prodId);
@@ -2624,7 +3002,7 @@ function buildHistoryTableHtml(filtered) {
       <td class="text-right font-mono" style="font-weight:700; color:var(--color-primary)">${formatTaka(sale.profit)}</td>
       <td class="text-right">
         <button type="button" class="btn btn-outline btn-sm" onclick="showInvoiceModal('${esc(sale.id)}')">👁️ ${isBn ? 'মেমো' : 'Memo'}</button>
-        <button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger)" onclick="revertSaleRecord('${esc(sale.id)}')">🗑️</button>
+        ${isSupervisorUser() ? `<button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger)" onclick="revertSaleRecord('${esc(sale.id)}')">🗑️</button>` : ''}
       </td>
     </tr>`).join('')}
   </tbody></table>`;
@@ -2640,6 +3018,7 @@ window.renderHistoryTableOnly = function() {
 };
 
 window.revertSaleRecord = async function(saleId) {
+  if (!(await requireSupervisorAccess())) return;
   const sale = state.sales.find((s) => s.id === String(saleId));
   if (!sale) return;
   for (const it of sale.items || []) {
@@ -2684,9 +3063,11 @@ function renderRestock(container) {
         ${[...outOfStock, ...lowStock, ...optimal].map((p) => `<tr>
           <td><div class="product-name-flex">${renderProductThumbHtml(p, 'thumb-sm')}<div><strong>${esc(cleanProductTitle(p.name))}</strong><div style="font-size:0.8rem; color:var(--color-text-subtle)">${esc(p.category)}</div></div></div></td>
           <td class="text-center font-mono" style="font-weight:800">${p.stock} ${esc(p.unit)}</td>
-          <td class="text-center"><input type="number" id="restock-price-${p.id}" class="form-control font-mono" style="width:95px; text-align:center; display:inline-block" value="${p.buy_price}" /></td>
-          <td class="text-center"><input type="number" id="restock-qty-${p.id}" class="form-control font-mono" style="width:90px; text-align:center; display:inline-block" value="${p.stock === 0 ? 100 : 50}" min="1" /></td>
-          <td class="text-right"><button type="button" class="btn btn-primary btn-sm" onclick="submitRestock(${p.id})">+ ${isBn ? 'রিস্টক' : 'Restock'}</button></td>
+          <td class="text-center"><input type="number" id="restock-price-${p.id}" class="form-control font-mono" style="width:95px; text-align:center; display:inline-block" value="${p.buy_price}" ${isSupervisorUser() ? '' : 'disabled'} /></td>
+          <td class="text-center"><input type="number" id="restock-qty-${p.id}" class="form-control font-mono" style="width:90px; text-align:center; display:inline-block" value="${p.stock === 0 ? 100 : 50}" min="1" ${isSupervisorUser() ? '' : 'disabled'} /></td>
+          <td class="text-right">${isSupervisorUser()
+            ? `<button type="button" class="btn btn-primary btn-sm" onclick="submitRestock(${p.id})">+ ${isBn ? 'রিস্টক' : 'Restock'}</button>`
+            : `<button type="button" class="btn btn-outline btn-sm" onclick="openSupervisorLoginModal()">🔒 ${isBn ? 'লগইন প্রয়োজন' : 'Login'}</button>`}</td>
         </tr>`).join('')}
       </tbody></table></div>
     </div>
@@ -2694,6 +3075,7 @@ function renderRestock(container) {
 }
 
 window.submitRestock = async function(prodId) {
+  if (!(await requireSupervisorAccess())) return;
   const prod = state.products.find((p) => p.id === prodId);
   if (!prod) return;
   const qty = Math.max(0, toSafeNumber(document.getElementById(`restock-qty-${prodId}`)?.value, 0));
@@ -2920,6 +3302,7 @@ function refreshModalProductImagePreview() {
 }
 
 window.handleModalProductImageUpload = async function(inputEl) {
+  if (!(await requireSupervisorAccess())) { if (inputEl) inputEl.value = ''; return; }
   const file = inputEl.files && inputEl.files[0];
   if (!file) return;
   state.modalProductUploading = true;
@@ -2953,7 +3336,8 @@ window.clearModalProductImage = function() {
   refreshModalProductImagePreview();
 };
 
-window.showProductModal = function(prodId) {
+window.showProductModal = async function(prodId) {
+  if (!(await requireSupervisorAccess())) return;
   state.editingProductId = prodId;
   const overlay = document.getElementById('product-modal-overlay');
   if (!overlay) return;
@@ -2980,6 +3364,7 @@ window.closeProductModal = () => {
 
 window.handleSaveProductModal = async function(e) {
   e.preventDefault();
+  if (!(await requireSupervisorAccess())) return;
   if (state.modalProductUploading || state.isSavingProductModal) return;
   const name = document.getElementById('modal-prod-name').value.trim();
   if (!name) return;
@@ -3029,7 +3414,8 @@ window.handleSaveProductModal = async function(e) {
   }
 };
 
-window.openCustomerSettingsModal = function(targetCustId) {
+window.openCustomerSettingsModal = async function(targetCustId) {
+  if (!(await requireSupervisorAccess())) return;
   const overlay = document.getElementById('customer-settings-modal-overlay');
   if (!overlay) return;
   if (targetCustId) state.editingCustomerId = targetCustId;
@@ -3075,6 +3461,7 @@ window.renderCustomerSettingsModal = function() {
 };
 
 window.uploadCustomerPhoto = async function(custId, inputEl) {
+  if (!(await requireSupervisorAccess())) { if (inputEl) inputEl.value = ''; return; }
   const file = inputEl.files && inputEl.files[0];
   if (!file) return;
   const cust = state.customers.find((c) => c.id === custId);
@@ -3111,6 +3498,7 @@ window.uploadCustomerPhoto = async function(custId, inputEl) {
 };
 
 window.resetCustomerPhoto = async function(custId) {
+  if (!(await requireSupervisorAccess())) return;
   const cust = state.customers.find((c) => c.id === custId);
   if (!cust) return;
   delete cust.customPhoto;
@@ -3127,6 +3515,7 @@ window.resetCustomerPhoto = async function(custId) {
 };
 
 window.saveCustomerProfileEdit = async function(custId) {
+  if (!(await requireSupervisorAccess())) return;
   if (state.isSavingCustomerEdit) return;
   const cust = state.customers.find((c) => c.id === custId);
   if (!cust) return;
@@ -3170,7 +3559,8 @@ window.saveCustomerProfileEdit = async function(custId) {
   renderCustomerSettingsModal();
 };
 
-window.resetCustomersDefault = function() {
+window.resetCustomersDefault = async function() {
+  if (!(await requireSupervisorAccess())) return;
   state.customers = JSON.parse(JSON.stringify(INITIAL_REGULAR_CUSTOMERS));
   saveJsonStorage(STORAGE_KEYS.CUSTOMERS, state.customers);
   showToast('১০ জন নিয়মিত গ্রাহকের তালিকা রিসেট হয়েছে', 'info');
@@ -3251,6 +3641,7 @@ function buildCleanProductUpsertList(items) {
 }
 
 window.seedDefaultProductsToSupabase = async function() {
+  if (!(await requireSupervisorAccess())) return;
   state.products = JSON.parse(JSON.stringify(INITIAL_PRODUCTS));
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (supabaseClient) {
@@ -3261,6 +3652,7 @@ window.seedDefaultProductsToSupabase = async function() {
 };
 
 window.resetAllData = async function() {
+  if (!(await requireSupervisorAccess())) return;
   state.products = JSON.parse(JSON.stringify(INITIAL_PRODUCTS));
   state.sales = [];
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
@@ -3390,6 +3782,27 @@ function ensureStandaloneEnhancements() {
     b.onclick = () => window.openFontSettingsModal();
     actionZone.insertBefore(b, actionZone.firstChild);
   }
+  if (actionZone && !document.getElementById('supervisor-auth-btn')) {
+    const b = document.createElement('button');
+    b.id = 'supervisor-auth-btn';
+    b.type = 'button';
+    b.className = 'btn btn-outline btn-sm';
+    b.textContent = '🔒 লগইন';
+    b.onclick = () => window.openSupervisorLoginModal();
+    const resetEl = document.getElementById('reset-data-btn');
+    if (resetEl && resetEl.parentNode === actionZone) {
+      actionZone.insertBefore(b, resetEl);
+    } else {
+      actionZone.appendChild(b);
+    }
+  }
+  if (!document.getElementById('supervisor-login-modal-overlay')) {
+    const m = document.createElement('div');
+    m.id = 'supervisor-login-modal-overlay';
+    m.className = 'modal-overlay';
+    m.innerHTML = `<div class="modal-card" style="max-width:440px;"><div class="modal-header panel-header-indigo" style="color:#fff;"><div><h3 style="font-size:1.1rem; font-weight:800;">🛡️ সুপারভাইজার অ্যাক্সেস</h3><div style="font-size:0.82rem; opacity:0.9;">ছবি, তথ্য পরিবর্তন ও বিক্রি এন্ট্রির জন্য লগইন করুন</div></div><button type="button" class="btn-icon" style="color:#fff;" onclick="closeSupervisorLoginModal()">✕</button></div><div class="modal-body" id="supervisor-login-modal-body"></div></div>`;
+    document.body.appendChild(m);
+  }
   if (!document.getElementById('customer-settings-modal-overlay')) {
     const m = document.createElement('div');
     m.id = 'customer-settings-modal-overlay';
@@ -3408,6 +3821,31 @@ function ensureStandaloneEnhancements() {
 
 document.addEventListener('DOMContentLoaded', () => {
   ensureStandaloneEnhancements();
+  updateSupervisorAuthUI();
+
+  if (supabaseClient && supabaseClient.auth && typeof supabaseClient.auth.onAuthStateChange === 'function') {
+    supabaseClient.auth.onAuthStateChange(async (event, session) => {
+      if (!session || !session.user) {
+        clearSupervisorAuthCache();
+        updateSupervisorAuthUI();
+        render();
+        return;
+      }
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+        const verified = await verifyUserInSupervisorsTable(session.user);
+        if (verified) {
+          cachedSupToken = session.access_token;
+          cachedSupUser = verified;
+          cachedSupCheckedAt = Date.now();
+          state.supervisor = verified;
+        } else {
+          clearSupervisorAuthCache();
+        }
+        updateSupervisorAuthUI();
+        render();
+      }
+    });
+  }
 
   document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
