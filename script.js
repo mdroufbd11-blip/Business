@@ -330,12 +330,15 @@ const state = {
   modalProductUploading: false,
   newCustomerPhotoUrl: '',
   newCustomerUploading: false,
+  isSavingCustomer: false,
+  isSavingCustomerEdit: false,
   uploadingCustomerId: null,
   uploadingProductId: null,
   isLoading: true,
   isSubmitting: false,
   syncMode: 'connecting',
   syncMessage: '',
+  customersSyncError: '',
   storageRlsBlocked: false,
   storageRlsDismissed: false,
 };
@@ -444,6 +447,244 @@ function normalizeSale(raw) {
   };
 }
 
+let detectedCustomerCols = null;
+
+function recordCustomerColumns(rows) {
+  if (Array.isArray(rows) && rows.length > 0 && rows[0] && typeof rows[0] === 'object') {
+    const next = new Set(detectedCustomerCols ? Array.from(detectedCustomerCols) : []);
+    Object.keys(rows[0]).forEach((k) => next.add(k));
+    detectedCustomerCols = next;
+  }
+}
+
+function normalizeCustomer(raw, fallbackVisuals) {
+  const r = raw || {};
+  const rawId = r.id !== undefined && r.id !== null ? String(r.id) : '';
+  const name = String(r.name ?? r.customerName ?? r.customer_name ?? r.full_name ?? (fallbackVisuals && fallbackVisuals.name) ?? '').trim();
+  const matchedInit = INITIAL_REGULAR_CUSTOMERS.find(
+    (c) => (rawId && c.id === rawId) || (name && c.name.trim() === name)
+  );
+  const visuals = fallbackVisuals || matchedInit || {};
+  const colors = ['#059669', '#4f46e5', '#d97706', '#0891b2', '#e11d48'];
+  return {
+    id: rawId || visuals.id || ('cust_' + Date.now()),
+    name,
+    shopName: String(r.shopName ?? r.shop_name ?? r.shop ?? r.business_name ?? visuals.shopName ?? 'নিয়মিত ক্রেতা').trim() || 'নিয়মিত ক্রেতা',
+    phone: String(r.phone ?? r.customerPhone ?? r.customer_phone ?? r.mobile ?? visuals.phone ?? '').trim(),
+    Image: normalizeImageUrl(r.Image ?? r.image ?? r.image_url ?? r.photo_url ?? r.avatar_url ?? visuals.Image),
+    customPhoto: '',
+    shirtColor: visuals.shirtColor || colors[Math.abs(name.length) % colors.length],
+    skinTone: visuals.skinTone || '#d99b72',
+    hairColor: visuals.hairColor || '#1e293b',
+    hasBeard: Boolean(visuals.hasBeard),
+    hasGlasses: Boolean(visuals.hasGlasses),
+    hasCap: Boolean(visuals.hasCap),
+  };
+}
+
+function mergeFetchedCustomersWithVisuals(rows, cachedCustomers) {
+  recordCustomerColumns(rows);
+  const cachedById = {};
+  const cachedByName = {};
+  (cachedCustomers || []).forEach((c) => {
+    if (c && c.id) cachedById[String(c.id)] = c;
+    if (c && c.name) cachedByName[String(c.name).trim()] = c;
+  });
+  return (rows || [])
+    .map((row) => {
+      const rId = row.id !== undefined && row.id !== null ? String(row.id) : '';
+      const rName = String(row.name ?? row.customerName ?? row.customer_name ?? row.full_name ?? '').trim();
+      const cachedMatch = (rId && cachedById[rId]) || (rName && cachedByName[rName]) || null;
+      const initMatch = INITIAL_REGULAR_CUSTOMERS.find((c) => (rId && c.id === rId) || (rName && c.name.trim() === rName)) || null;
+      return normalizeCustomer(row, cachedMatch || initMatch);
+    })
+    .filter((c) => Boolean(c.name));
+}
+
+function buildAdaptiveCustomerPayload(cust, includeId) {
+  const cleanImage = normalizeImageUrl(cust.Image) || null;
+  const cleanName = String(cust.name || '').trim();
+  const cleanShop = String(cust.shopName || '').trim() || 'নিয়মিত ক্রেতা';
+  const cleanPhone = String(cust.phone || '').trim();
+
+  if (detectedCustomerCols && detectedCustomerCols.size > 0) {
+    const payload = {};
+    if (includeId && cust.id && detectedCustomerCols.has('id')) payload.id = cust.id;
+    const nameCol = ['name', 'customerName', 'customer_name', 'full_name'].find((k) => detectedCustomerCols.has(k));
+    if (nameCol) payload[nameCol] = cleanName;
+    const shopCol = ['shopName', 'shop_name', 'shop', 'business_name'].find((k) => detectedCustomerCols.has(k));
+    if (shopCol) payload[shopCol] = cleanShop;
+    const phoneCol = ['phone', 'customerPhone', 'customer_phone', 'mobile'].find((k) => detectedCustomerCols.has(k));
+    if (phoneCol) payload[phoneCol] = cleanPhone;
+    const imgCol = ['Image', 'image', 'image_url', 'photo_url', 'avatar_url'].find((k) => detectedCustomerCols.has(k));
+    if (imgCol) payload[imgCol] = cleanImage;
+    return payload;
+  }
+
+  const base = {
+    name: cleanName,
+    shopName: cleanShop,
+    phone: cleanPhone,
+    Image: cleanImage,
+  };
+  if (includeId && cust.id) base.id = cust.id;
+  return base;
+}
+
+function extractMissingCustomerColumn(errMsg) {
+  const m1 = String(errMsg || '').match(/Could not find the '([^']+)' column/i);
+  if (m1 && m1[1]) return m1[1];
+  const m2 = String(errMsg || '').match(/column "([^"]+)" of relation/i);
+  if (m2 && m2[1]) return m2[1];
+  const m3 = String(errMsg || '').match(/column [a-z0-9_]+\.([a-zA-Z0-9_]+) does not exist/i);
+  if (m3 && m3[1]) return m3[1];
+  return null;
+}
+
+function adaptCustomerPayloadOnError(payload, errMsg, cust, triedKeys) {
+  const missingCol = extractMissingCustomerColumn(errMsg);
+  if (!missingCol) return null;
+  const next = Object.assign({}, payload);
+  const cleanImage = normalizeImageUrl(cust.Image) || null;
+  const swapOrDrop = (currKey, candidates, val) => {
+    if (!(currKey in next)) return false;
+    delete next[currKey];
+    triedKeys.add(currKey);
+    for (let i = 0; i < candidates.length; i++) {
+      if (!triedKeys.has(candidates[i])) {
+        next[candidates[i]] = val;
+        triedKeys.add(candidates[i]);
+        return true;
+      }
+    }
+    return true;
+  };
+  if (['shopName', 'shop_name', 'shop', 'business_name'].includes(missingCol)) {
+    swapOrDrop(missingCol, ['shop_name', 'shop', 'business_name'], String(cust.shopName || '').trim() || 'নিয়মিত ক্রেতা');
+    return next;
+  }
+  if (['Image', 'image', 'image_url', 'photo_url', 'avatar_url'].includes(missingCol)) {
+    swapOrDrop(missingCol, ['image', 'image_url', 'photo_url'], cleanImage);
+    return next;
+  }
+  if (['phone', 'customerPhone', 'customer_phone', 'mobile'].includes(missingCol)) {
+    swapOrDrop(missingCol, ['customerPhone', 'customer_phone', 'mobile'], String(cust.phone || '').trim());
+    return next;
+  }
+  if (['name', 'customerName', 'customer_name', 'full_name'].includes(missingCol)) {
+    swapOrDrop(missingCol, ['customerName', 'customer_name', 'full_name'], String(cust.name || '').trim());
+    return next;
+  }
+  if (missingCol in next) {
+    delete next[missingCol];
+    triedKeys.add(missingCol);
+    return next;
+  }
+  return null;
+}
+
+function formatCustomerDbError(err, actionLabel) {
+  const msg = (err && err.message) ? err.message : 'Supabase customers query failed';
+  const code = (err && err.code) ? err.code : '';
+  if (code === '42501' || msg.toLowerCase().includes('row-level security')) {
+    return `customers টেবিলে RLS পলিসি ব্লক করেছে (${actionLabel})। anon/authenticated রোলের জন্য SELECT, INSERT ও UPDATE পলিসি চালু আছে কিনা যাচাই করুন: ${msg}`;
+  }
+  return msg;
+}
+
+async function insertCustomerToDb(cust) {
+  if (!supabaseClient) return { ok: false, error: 'Supabase ক্লায়েন্ট সংযুক্ত নয়।' };
+  let payload = buildAdaptiveCustomerPayload(cust, true);
+  const triedKeys = new Set(Object.keys(payload));
+  try {
+    let res = await supabaseClient.from('customers').insert([payload]).select();
+    for (let attempt = 0; attempt < 6 && res.error; attempt++) {
+      const code = res.error.code || '';
+      const msg = res.error.message || '';
+      const lower = msg.toLowerCase();
+      if (code === '22P02' && 'id' in payload) {
+        const clone = Object.assign({}, payload);
+        delete clone.id;
+        payload = clone;
+        res = await supabaseClient.from('customers').insert([payload]).select();
+        continue;
+      }
+      if ((code === '23502' || lower.includes('null value in column "id"')) && !('id' in payload)) {
+        payload = Object.assign({}, payload, { id: cust.id || generateFallbackUuid() });
+        res = await supabaseClient.from('customers').insert([payload]).select();
+        if (res.error && res.error.code === '22P02') {
+          payload = Object.assign({}, payload, { id: generateFallbackUuid() });
+          res = await supabaseClient.from('customers').insert([payload]).select();
+        }
+        continue;
+      }
+      if (code === 'PGRST204' || code === '42703' || lower.includes('column')) {
+        const adapted = adaptCustomerPayloadOnError(payload, msg, cust, triedKeys);
+        if (adapted) {
+          payload = adapted;
+          res = await supabaseClient.from('customers').insert([payload]).select();
+          continue;
+        }
+      }
+      break;
+    }
+    if (res.error) return { ok: false, error: formatCustomerDbError(res.error, 'INSERT') };
+    if (Array.isArray(res.data) && res.data.length > 0) {
+      recordCustomerColumns(res.data);
+      return { ok: true, customer: normalizeCustomer(res.data[0], cust) };
+    }
+    return { ok: true, customer: cust };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || 'Network error' };
+  }
+}
+
+async function updateCustomerInDb(cust, previousName) {
+  if (!supabaseClient) return { ok: false, error: 'Supabase ক্লায়েন্ট সংযুক্ত নয়।' };
+  let payload = buildAdaptiveCustomerPayload(cust, false);
+  const triedKeys = new Set(Object.keys(payload));
+
+  async function runUpdate(matchCol, matchVal) {
+    let res = await supabaseClient.from('customers').update(payload).eq(matchCol, matchVal).select();
+    for (let attempt = 0; attempt < 6 && res.error; attempt++) {
+      const code = res.error.code || '';
+      const msg = res.error.message || '';
+      const lower = msg.toLowerCase();
+      if (code === 'PGRST204' || code === '42703' || lower.includes('column')) {
+        const adapted = adaptCustomerPayloadOnError(payload, msg, cust, triedKeys);
+        if (adapted) {
+          payload = adapted;
+          res = await supabaseClient.from('customers').update(payload).eq(matchCol, matchVal).select();
+          continue;
+        }
+      }
+      break;
+    }
+    return res;
+  }
+
+  try {
+    let res = await runUpdate('id', cust.id);
+    const notMatched = (res.error && res.error.code === '22P02') || (!res.error && (!res.data || res.data.length === 0));
+    if (notMatched) {
+      const nameCol = (detectedCustomerCols && ['name', 'customerName', 'customer_name', 'full_name'].find((k) => detectedCustomerCols.has(k))) || 'name';
+      const searchName = String(previousName || cust.name || '').trim();
+      if (searchName) res = await runUpdate(nameCol, searchName);
+    }
+    if (!res.error && (!res.data || res.data.length === 0)) {
+      return await insertCustomerToDb(cust);
+    }
+    if (res.error) return { ok: false, error: formatCustomerDbError(res.error, 'UPDATE') };
+    if (Array.isArray(res.data) && res.data.length > 0) {
+      recordCustomerColumns(res.data);
+      return { ok: true, customer: normalizeCustomer(res.data[0], cust) };
+    }
+    return { ok: true, customer: cust };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || 'Network error' };
+  }
+}
+
 window.loadState = async function() {
   try {
     const savedLang = localStorage.getItem(STORAGE_KEYS.LANG);
@@ -457,7 +698,8 @@ window.loadState = async function() {
   render();
 
   const savedCust = loadJsonStorage(STORAGE_KEYS.CUSTOMERS, null);
-  state.customers = Array.isArray(savedCust) && savedCust.length > 0 ? savedCust : JSON.parse(JSON.stringify(INITIAL_REGULAR_CUSTOMERS));
+  const cachedCustomers = Array.isArray(savedCust) && savedCust.length > 0 ? savedCust : JSON.parse(JSON.stringify(INITIAL_REGULAR_CUSTOMERS));
+  state.customers = cachedCustomers;
   const fallbackProducts = (loadJsonStorage(STORAGE_KEYS.PRODUCTS, []) || []).map(normalizeProduct);
   const fallbackSales = (loadJsonStorage(STORAGE_KEYS.SALES, []) || []).map(normalizeSale);
 
@@ -472,10 +714,22 @@ window.loadState = async function() {
   }
 
   try {
-    const [prodRes, salesRes] = await Promise.all([
+    const [prodRes, salesRes, custRes] = await Promise.all([
       supabaseClient.from('products').select('*').order('id', { ascending: true }),
       supabaseClient.from('sales').select('*').order('date', { ascending: false }),
+      supabaseClient.from('customers').select('*'),
     ]);
+
+    if (!custRes.error && Array.isArray(custRes.data) && custRes.data.length > 0) {
+      state.customers = mergeFetchedCustomersWithVisuals(custRes.data, cachedCustomers);
+      state.customersSyncError = '';
+      saveJsonStorage(STORAGE_KEYS.CUSTOMERS, state.customers);
+    } else if (custRes.error) {
+      state.customersSyncError = formatCustomerDbError(custRes.error, 'SELECT');
+      console.warn('Supabase customers select error:', custRes.error);
+    } else {
+      state.customersSyncError = '';
+    }
 
     if (prodRes.error || salesRes.error) {
       const errObj = prodRes.error || salesRes.error;
@@ -512,8 +766,18 @@ window.loadState = async function() {
         return s;
       });
       syncCustomerImagesFromSales();
+
+      if (state.customers.length > 0) {
+        const currentSelected = state.customers.find((c) => c.id === state.selectedCustomerId) || state.customers.find((c) => c.name === state.posCustomerName);
+        if (!currentSelected) {
+          state.selectedCustomerId = state.customers[0].id;
+          state.posCustomerName = state.customers[0].name;
+          state.posCustomerPhone = state.customers[0].phone || '';
+        }
+      }
+
       state.syncMode = 'supabase';
-      state.syncMessage = '';
+      state.syncMessage = state.customersSyncError ? ('customers: ' + state.customersSyncError) : '';
       saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
       saveJsonStorage(STORAGE_KEYS.SALES, state.sales);
     }
@@ -538,9 +802,11 @@ function syncCustomerImagesFromSales() {
   });
   let changed = false;
   state.customers = (state.customers || []).map((c) => {
+    const directImg = normalizeImageUrl(c.Image);
+    if (directImg) return c;
     const key = String(c.name || '').trim();
     const fromSale = map[key];
-    if (fromSale && c.Image !== fromSale) {
+    if (fromSale) {
       changed = true;
       return Object.assign({}, c, { Image: fromSale });
     }
@@ -552,12 +818,13 @@ function syncCustomerImagesFromSales() {
 function getCustomerImageUrl(customerName, custObj) {
   const c = custObj || (state.customers || []).find((cu) => cu.name === customerName);
   const directCust = normalizeImageUrl(c && (c.Image || c.customPhoto));
+  if (directCust) return directCust;
   const key = String(customerName || (c && c.name) || '').trim();
   if (key) {
     const foundSale = (state.sales || []).find((s) => String(s.customerName || '').trim() === key && normalizeImageUrl(s.Image));
     if (foundSale) return normalizeImageUrl(foundSale.Image);
   }
-  return directCust || '';
+  return '';
 }
 
 function getProductByTitle(title) {
@@ -1297,7 +1564,7 @@ function renderDashboard(container) {
                     </label>
                     ${state.newCustomerPhotoUrl ? `<span style="font-size:0.82rem; font-weight:700; color:var(--color-primary);">✓ ${isBn ? 'ছবি সংযুক্ত' : 'Photo attached'}</span>` : ''}
                   </div>
-                  <button type="button" class="btn btn-primary btn-sm" ${state.newCustomerUploading ? 'disabled' : ''} onclick="saveNewCustomer()">${isBn ? 'গ্রাহক সংরক্ষণ ও সিলেক্ট' : 'Save & Select'}</button>
+                  <button type="button" class="btn btn-primary btn-sm" ${(state.newCustomerUploading || state.isSavingCustomer) ? 'disabled' : ''} onclick="saveNewCustomer()">${state.isSavingCustomer ? (isBn ? 'সংরক্ষণ হচ্ছে...' : 'Saving...') : (isBn ? 'গ্রাহক সংরক্ষণ ও সিলেক্ট' : 'Save & Select')}</button>
                 </div>
               </div>` : ''}
 
@@ -1475,16 +1742,24 @@ window.uploadSelectedBannerCustomerPhoto = async function(inputEl) {
   state.uploadingCustomerId = null;
   const validUrl = normalizeImageUrl(res.publicUrl);
   if (res.ok && validUrl) {
+    let custDbRes = { ok: true };
     if (cust) {
       cust.Image = validUrl;
       cust.customPhoto = '';
+      custDbRes = await updateCustomerInDb(cust, cName);
+      if (custDbRes.ok && custDbRes.customer && custDbRes.customer.id) {
+        cust.id = custDbRes.customer.id;
+        state.selectedCustomerId = cust.id;
+      }
       saveJsonStorage(STORAGE_KEYS.CUSTOMERS, state.customers);
     }
-    const dbRes = await updateCustomerSalesImageInDb(cName, validUrl);
-    if (!dbRes.ok) {
-      showToast(`${cName}-এর ছবি Bucket 01-এ আপলোড হয়েছে, তবে sales টেবিলে সেভ হয়নি: ${dbRes.error}`, 'error');
+    const salesDbRes = await updateCustomerSalesImageInDb(cName, validUrl);
+    if (!custDbRes.ok) {
+      showToast(`${cName}-এর ছবি Bucket 01-এ আপলোড হয়েছে, তবে customers টেবিলে সেভ হয়নি: ${custDbRes.error}`, 'error');
+    } else if (!salesDbRes.ok) {
+      showToast(`${cName}-এর ছবি customers টেবিলে সেভ হয়েছে! (sales সতর্কতা: ${salesDbRes.error})`, 'info');
     } else {
-      showToast(`${cName}-এর স্থায়ী Public ছবির লিংক সফলভাবে আপডেট হয়েছে!`, 'success');
+      showToast(`${cName}-এর স্থায়ী Public ছবির লিংক customers ও sales টেবিলে আপডেট হয়েছে!`, 'success');
     }
     const grid = document.getElementById('pos-customer-grid');
     if (grid) grid.innerHTML = renderCustomerGridHtml();
@@ -1499,32 +1774,43 @@ window.uploadSelectedBannerCustomerPhoto = async function(inputEl) {
 };
 
 window.saveNewCustomer = async function() {
+  if (state.isSavingCustomer) return;
   const name = (document.getElementById('new-cust-name')?.value || '').trim();
   const shop = (document.getElementById('new-cust-shop')?.value || '').trim();
   const phone = (document.getElementById('new-cust-phone')?.value || '').trim();
   if (!name) { showToast(state.lang === 'bn' ? 'দয়া করে গ্রাহকের নাম লিখুন!' : 'Enter customer name!', 'error'); return; }
   const colors = ['#059669', '#4f46e5', '#d97706', '#0891b2', '#e11d48'];
   const photoUrl = normalizeImageUrl(state.newCustomerPhotoUrl);
-  const cust = {
+  const draftCust = {
     id: 'cust_' + Date.now(),
     name,
     shopName: shop || 'নিয়মিত ক্রেতা',
     phone,
     Image: photoUrl || '',
-    customPhoto: photoUrl || '',
+    customPhoto: '',
     shirtColor: colors[state.customers.length % colors.length],
     skinTone: '#d99b72',
     hairColor: '#1e293b',
   };
-  state.customers.unshift(cust);
+  state.isSavingCustomer = true;
+  render();
+  const dbRes = await insertCustomerToDb(draftCust);
+  state.isSavingCustomer = false;
+  if (!dbRes.ok) {
+    showToast(dbRes.error || (state.lang === 'bn' ? 'Supabase customers টেবিলে সেভ ব্যর্থ হয়েছে!' : 'Customer save failed!'), 'error');
+    render();
+    return;
+  }
+  const savedCust = dbRes.customer || draftCust;
+  state.customers.unshift(savedCust);
   saveJsonStorage(STORAGE_KEYS.CUSTOMERS, state.customers);
-  if (photoUrl) await updateCustomerSalesImageInDb(name, photoUrl);
-  state.selectedCustomerId = cust.id;
-  state.posCustomerName = cust.name;
-  state.posCustomerPhone = cust.phone;
+  if (photoUrl) await updateCustomerSalesImageInDb(savedCust.name, photoUrl);
+  state.selectedCustomerId = savedCust.id;
+  state.posCustomerName = savedCust.name;
+  state.posCustomerPhone = savedCust.phone || '';
   state.showAddCustomerForm = false;
   state.newCustomerPhotoUrl = '';
-  showToast(state.lang === 'bn' ? 'নতুন গ্রাহক যোগ হয়েছে!' : 'Customer added!', 'success');
+  showToast(state.lang === 'bn' ? 'নতুন গ্রাহক Supabase customers টেবিলে যুক্ত হয়েছে!' : 'Customer saved to Supabase!', 'success');
   render();
 };
 
@@ -2464,7 +2750,7 @@ window.renderCustomerSettingsModal = function() {
           <input type="url" id="edit-cust-image-${esc(c.id)}" class="form-control font-mono" style="margin-bottom:8px; padding:6px 10px; font-size:0.82rem;" placeholder="https://.../storage/v1/object/public/01/..." value="${esc(resolvedPhoto)}" />
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <label class="btn btn-outline btn-sm" style="cursor:pointer;">📷 ${isUploading ? (isBn ? 'আপলোড হচ্ছে...' : 'Uploading...') : (isBn ? 'ছবি দিন (Bucket 01)' : 'Upload Photo')}<input type="file" accept="image/*" style="display:none" ${isUploading ? 'disabled' : ''} onchange="uploadCustomerPhoto('${esc(c.id)}', this)" /></label>
-            <button type="button" class="btn btn-primary btn-sm" onclick="saveCustomerProfileEdit('${esc(c.id)}')">${isBn ? 'সংরক্ষণ' : 'Save'}</button>
+            <button type="button" class="btn btn-primary btn-sm" ${state.isSavingCustomerEdit ? 'disabled' : ''} onclick="saveCustomerProfileEdit('${esc(c.id)}')">${state.isSavingCustomerEdit ? (isBn ? 'সেভ হচ্ছে...' : 'Saving...') : (isBn ? 'সংরক্ষণ' : 'Save')}</button>
             <button type="button" class="btn btn-outline btn-sm" onclick="state.editingCustomerId=null; renderCustomerSettingsModal()">${isBn ? 'বাতিল' : 'Cancel'}</button>
           </div>
         ` : `
@@ -2499,12 +2785,21 @@ window.uploadCustomerPhoto = async function(custId, inputEl) {
   }
   cust.Image = validUrl;
   cust.customPhoto = '';
+  const custDbRes = await updateCustomerInDb(cust, cust.name);
+  if (custDbRes.ok && custDbRes.customer && custDbRes.customer.id) {
+    const oldId = cust.id;
+    cust.id = custDbRes.customer.id;
+    if (state.selectedCustomerId === oldId) state.selectedCustomerId = cust.id;
+    if (state.editingCustomerId === oldId) state.editingCustomerId = cust.id;
+  }
   saveJsonStorage(STORAGE_KEYS.CUSTOMERS, state.customers);
-  const dbRes = await updateCustomerSalesImageInDb(cust.name, validUrl);
-  if (!dbRes.ok) {
-    showToast(`${cust.name}-এর ছবি Bucket 01-এ আপলোড হয়েছে, তবে sales টেবিলে সেভ হয়নি: ${dbRes.error}`, 'error');
+  const salesDbRes = await updateCustomerSalesImageInDb(cust.name, validUrl);
+  if (!custDbRes.ok) {
+    showToast(`${cust.name}-এর ছবি Bucket 01-এ আপলোড হয়েছে, তবে customers টেবিলে সেভ হয়নি: ${custDbRes.error}`, 'error');
+  } else if (!salesDbRes.ok) {
+    showToast(`${cust.name}-এর ছবি Bucket 01 ও customers.Image-এ আপডেট হয়েছে!`, 'success');
   } else {
-    showToast(`${cust.name}-এর ছবি Bucket 01 ও sales.Image-এ আপডেট হয়েছে!`, 'success');
+    showToast(`${cust.name}-এর ছবি Bucket 01, customers ও sales.Image-এ আপডেট হয়েছে!`, 'success');
   }
   renderCustomerSettingsModal();
 };
@@ -2514,34 +2809,58 @@ window.resetCustomerPhoto = async function(custId) {
   if (!cust) return;
   delete cust.customPhoto;
   delete cust.Image;
+  const custDbRes = await updateCustomerInDb(cust, cust.name);
   saveJsonStorage(STORAGE_KEYS.CUSTOMERS, state.customers);
   await updateCustomerSalesImageInDb(cust.name, null);
-  showToast(`${cust.name}-এর ডিফল্ট অবতার ফেরানো হয়েছে`, 'info');
+  if (!custDbRes.ok) {
+    showToast(`customers টেবিল আপডেট ব্যর্থ: ${custDbRes.error}`, 'error');
+  } else {
+    showToast(`${cust.name}-এর ডিফল্ট অবতার ফেরানো হয়েছে`, 'info');
+  }
   renderCustomerSettingsModal();
 };
 
 window.saveCustomerProfileEdit = async function(custId) {
+  if (state.isSavingCustomerEdit) return;
   const cust = state.customers.find((c) => c.id === custId);
   if (!cust) return;
+  const prevName = cust.name;
   const n = document.getElementById(`edit-cust-name-${custId}`)?.value.trim();
   const s = document.getElementById(`edit-cust-shop-${custId}`)?.value.trim();
   const p = document.getElementById(`edit-cust-phone-${custId}`)?.value.trim();
   const imgUrl = normalizeImageUrl(document.getElementById(`edit-cust-image-${custId}`)?.value);
   if (!n) return;
-  cust.name = n;
-  cust.shopName = s || 'নিয়মিত ক্রেতা';
-  cust.phone = p || '';
-  if (imgUrl) {
-    cust.Image = imgUrl;
-    cust.customPhoto = imgUrl;
-  } else {
-    delete cust.Image;
-    delete cust.customPhoto;
+
+  const updatedObj = Object.assign({}, cust, {
+    name: n,
+    shopName: s || 'নিয়মিত ক্রেতা',
+    phone: p || '',
+    Image: imgUrl || '',
+    customPhoto: '',
+  });
+  state.isSavingCustomerEdit = true;
+  renderCustomerSettingsModal();
+  const custDbRes = await updateCustomerInDb(updatedObj, prevName);
+  state.isSavingCustomerEdit = false;
+  if (!custDbRes.ok) {
+    showToast(custDbRes.error || 'customers টেবিলে তথ্য আপডেট ব্যর্থ হয়েছে!', 'error');
+    renderCustomerSettingsModal();
+    return;
+  }
+
+  const savedCust = custDbRes.customer || updatedObj;
+  Object.assign(cust, savedCust);
+  if (!imgUrl) delete cust.Image;
+  delete cust.customPhoto;
+  if (state.selectedCustomerId === custId) {
+    state.selectedCustomerId = cust.id;
+    state.posCustomerName = cust.name;
+    state.posCustomerPhone = cust.phone || '';
   }
   saveJsonStorage(STORAGE_KEYS.CUSTOMERS, state.customers);
-  await updateCustomerSalesImageInDb(n, imgUrl || null);
+  await updateCustomerSalesImageInDb(cust.name, imgUrl || null);
   state.editingCustomerId = null;
-  showToast(`${n}-এর তথ্য সংরক্ষণ হয়েছে!`, 'success');
+  showToast(`${cust.name}-এর তথ্য Supabase customers টেবিলে সংরক্ষণ হয়েছে!`, 'success');
   renderCustomerSettingsModal();
 };
 
