@@ -23,9 +23,47 @@ const STORAGE_RLS_FIX_SQL = [
 
 function normalizeImageUrl(val) {
   if (typeof val !== 'string') return '';
-  const trimmed = val.trim();
+  var trimmed = val.trim();
   if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return '';
-  return trimmed;
+
+  // Reject temporary browser-local URLs (blob:, data:, file:, filesystem:)
+  var lower = trimmed.toLowerCase();
+  if (
+    lower.indexOf('blob:') === 0 ||
+    lower.indexOf('data:') === 0 ||
+    lower.indexOf('file:') === 0 ||
+    lower.indexOf('filesystem:') === 0
+  ) {
+    return '';
+  }
+
+  var baseUrl = SUPABASE_URL.replace(/\/+$/, '');
+  var cleanBucket = String(SUPABASE_STORAGE_BUCKET || '01').replace(/^\/+|\/+$/g, '');
+
+  // Convert relative Supabase Storage object paths to full permanent Public URLs
+  if (trimmed.indexOf('/storage/v1/') === 0) {
+    trimmed = baseUrl + trimmed;
+  } else if (trimmed.indexOf('storage/v1/') === 0) {
+    trimmed = baseUrl + '/' + trimmed;
+  } else if (trimmed.indexOf(cleanBucket + '/') === 0) {
+    trimmed = baseUrl + '/storage/v1/object/public/' + trimmed;
+  } else if (trimmed.indexOf('products/') === 0 || trimmed.indexOf('customers/') === 0) {
+    trimmed = baseUrl + '/storage/v1/object/public/' + cleanBucket + '/' + trimmed;
+  }
+
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return '';
+  }
+
+  try {
+    var parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.href;
+  } catch (err) {
+    return '';
+  }
 }
 
 let supabaseClient = null;
@@ -792,63 +830,32 @@ function compressImageToBlob(file, maxSize) {
   });
 }
 
-function compressImageToDataUrl(file, maxSize, quality) {
-  return new Promise((resolve) => {
-    if (!file) { resolve(''); return; }
-    const targetMax = maxSize || 320;
-    const targetQuality = typeof quality === 'number' ? quality : 0.78;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!rawDataUrl) { resolve(''); return; }
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        let w = img.width || targetMax;
-        let h = img.height || targetMax;
-        if (w > h && w > targetMax) { h = Math.round((h * targetMax) / w); w = targetMax; }
-        else if (h >= w && h > targetMax) { w = Math.round((w * targetMax) / h); h = targetMax; }
-        canvas.width = Math.max(1, w);
-        canvas.height = Math.max(1, h);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) { resolve(rawDataUrl); return; }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        try {
-          const out = canvas.toDataURL('image/jpeg', targetQuality);
-          resolve(out || rawDataUrl);
-        } catch (e) {
-          resolve(rawDataUrl);
-        }
-      };
-      img.onerror = () => resolve(rawDataUrl);
-      img.src = rawDataUrl;
-    };
-    reader.onerror = () => resolve('');
-    reader.readAsDataURL(file);
-  });
-}
-
-async function fallbackCompressForDb(file, bucketName, errMsg) {
-  var compactUrl = await compressImageToDataUrl(file, 320, 0.78);
-  if (!compactUrl) {
-    return {
-      ok: false,
-      error: 'Storage আপলোড ব্যর্থ (Bucket "' + bucketName + '"): ' + errMsg,
-    };
+async function verifyPublicUrlAccessible(publicUrl) {
+  try {
+    var res = await fetch(publicUrl, { method: 'HEAD', cache: 'no-store' });
+    if (res.status === 405) {
+      res = await fetch(publicUrl, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-0' },
+        cache: 'no-store',
+      });
+    }
+    if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
+      return { ok: false, status: res.status };
+    }
+    return { ok: true, status: res.status };
+  } catch (err) {
+    // Do not block a valid https:// Public URL if CORS/network proxy restricts HEAD
+    return { ok: true };
   }
-  state.storageRlsBlocked = true;
-  state.storageRlsDismissed = false;
-  return {
-    ok: true,
-    publicUrl: compactUrl,
-    storageFallback: true,
-    storageError: errMsg,
-  };
 }
 
 async function uploadImageToSupabaseStorage(file, folder, recordKey) {
   if (!file) {
     return { ok: false, error: 'কোনো ছবি ফাইল নির্বাচন করা হয়নি।' };
+  }
+  if (file.type && file.type.indexOf('image/') !== 0) {
+    return { ok: false, error: 'দয়া করে একটি সঠিক ছবির ফাইল (JPG/PNG/WebP) নির্বাচন করুন।' };
   }
 
   var bucketName = (typeof SUPABASE_STORAGE_BUCKET === 'string' && SUPABASE_STORAGE_BUCKET.trim())
@@ -856,7 +863,7 @@ async function uploadImageToSupabaseStorage(file, folder, recordKey) {
     : '01';
 
   if (!supabaseClient || !supabaseClient.storage) {
-    return fallbackCompressForDb(file, bucketName, 'Supabase Storage সংযোগ পাওয়া যায়নি');
+    return { ok: false, error: 'Supabase Storage ক্লায়েন্ট সংযুক্ত নয়।' };
   }
 
   var rawKey = String(recordKey || 'item').replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
@@ -865,7 +872,7 @@ async function uploadImageToSupabaseStorage(file, folder, recordKey) {
 
   var prepared = await compressImageToBlob(file, 800);
   if (!prepared || !prepared.blob) {
-    return fallbackCompressForDb(file, bucketName, 'ছবি প্রক্রিয়াকরণ ব্যর্থ হয়েছে');
+    return { ok: false, error: 'ছবি প্রক্রিয়াকরণ ব্যর্থ হয়েছে।' };
   }
 
   var ext = String(prepared.ext || 'jpg').replace(/[^a-zA-Z0-9]/g, '') || 'jpg';
@@ -908,20 +915,34 @@ async function uploadImageToSupabaseStorage(file, folder, recordKey) {
       var errMsg = uploadRes.error.message || 'Unknown storage error';
       var statusStr = String(uploadRes.error.statusCode || uploadRes.error.status || '');
       var lowerMsg = errMsg.toLowerCase();
-      var shouldFallback =
+
+      if (lowerMsg.indexOf('bucket') !== -1 && lowerMsg.indexOf('not found') !== -1) {
+        state.storageRlsBlocked = true;
+        state.storageRlsDismissed = false;
+        return {
+          ok: false,
+          isRlsOrBucketError: true,
+          error: 'Supabase Storage-এ "' + bucketName + '" নামের Public Bucket পাওয়া যায়নি। Dashboard → Storage-এ Bucket "' + bucketName + '" তৈরি করে Public চালু করুন।',
+        };
+      }
+
+      if (
         lowerMsg.indexOf('row-level security') !== -1 ||
         lowerMsg.indexOf('policy') !== -1 ||
         lowerMsg.indexOf('unauthorized') !== -1 ||
         lowerMsg.indexOf('permission') !== -1 ||
-        lowerMsg.indexOf('bucket') !== -1 ||
         statusStr === '403' ||
-        statusStr === '401' ||
-        statusStr === '400' ||
-        statusStr === '404';
-
-      if (shouldFallback) {
-        return fallbackCompressForDb(file, bucketName, errMsg);
+        statusStr === '401'
+      ) {
+        state.storageRlsBlocked = true;
+        state.storageRlsDismissed = false;
+        return {
+          ok: false,
+          isRlsOrBucketError: true,
+          error: 'Storage RLS পলিসি ব্লক করেছে (Bucket "' + bucketName + '")। SQL Editor-এ storage.objects-এর SELECT/INSERT/UPDATE পলিসি চালু করুন: ' + errMsg,
+        };
       }
+
       return {
         ok: false,
         error: 'Storage আপলোড ব্যর্থ (Bucket "' + bucketName + '"): ' + errMsg,
@@ -929,15 +950,31 @@ async function uploadImageToSupabaseStorage(file, folder, recordKey) {
     }
 
     var pubRes = supabaseClient.storage.from(bucketName).getPublicUrl(filePath);
-    var publicUrl = normalizeImageUrl(pubRes && pubRes.data ? pubRes.data.publicUrl : '');
-    if (!publicUrl) {
-      return fallbackCompressForDb(file, bucketName, 'পাবলিক URL তৈরি করা যায়নি');
+    var encodedPath = filePath.split('/').map(function(seg) { return encodeURIComponent(seg); }).join('/');
+    var fallbackPublicUrl = SUPABASE_URL.replace(/\/+$/, '') + '/storage/v1/object/public/' + bucketName + '/' + encodedPath;
+    var rawPublicUrl = (pubRes && pubRes.data && pubRes.data.publicUrl) ? pubRes.data.publicUrl : fallbackPublicUrl;
+    var publicUrl = normalizeImageUrl(rawPublicUrl) || normalizeImageUrl(fallbackPublicUrl);
+
+    if (!publicUrl || !/^https?:\/\//i.test(publicUrl)) {
+      return { ok: false, error: 'Supabase Storage থেকে স্থায়ী Public URL (https://) তৈরি করা যায়নি।' };
     }
+
+    var accessCheck = await verifyPublicUrlAccessible(publicUrl);
+    if (!accessCheck.ok) {
+      state.storageRlsBlocked = true;
+      state.storageRlsDismissed = false;
+      return {
+        ok: false,
+        isRlsOrBucketError: true,
+        error: 'ছবিটি আপলোড হয়েছে, কিন্তু Bucket "' + bucketName + '" Public নয় অথবা Public Read (SELECT) পলিসি চালু নেই (HTTP ' + accessCheck.status + ')। Dashboard → Storage → "' + bucketName + '" → Public ON করুন এবং RLS SQL রান করুন।',
+      };
+    }
+
     state.storageRlsBlocked = false;
     return { ok: true, publicUrl: publicUrl };
   } catch (err) {
     var exMsg = (err && err.message) ? err.message : 'Storage network error';
-    return fallbackCompressForDb(file, bucketName, exMsg);
+    return { ok: false, error: 'Storage আপলোড ব্যর্থ (Bucket "' + bucketName + '"): ' + exMsg };
   }
 }
 
@@ -1080,8 +1117,8 @@ function renderSyncNoticeBanner() {
   if (state.storageRlsBlocked && !state.storageRlsDismissed) {
     html += `<div class="sync-banner" style="background:var(--color-warning-light, #fffbeb); border-color:var(--color-warning, #f59e0b);">
       <div style="flex:1; min-width:220px;">
-        <strong>${isBn ? 'Bucket "01" RLS সীমাবদ্ধতা (স্বয়ংক্রিয় ব্যাকআপ চালু):' : 'Bucket "01" RLS Restricted (Auto-Saved Directly):'}</strong>
-        <span>${isBn ? 'ছবি সরাসরি ডাটাবেজে সংরক্ষণ করা হয়েছে। Bucket "01"-এ সরাসরি আপলোড চালু করতে SQL Editor-এ Storage RLS পলিসি রান করুন।' : 'Photo saved directly in database. Run the Storage RLS policy in SQL Editor to enable Bucket "01" uploads.'}</span>
+        <strong>${isBn ? 'Bucket "01" Public বা RLS পলিসি সমস্যা:' : 'Bucket "01" Public / RLS Policy Issue:'}</strong>
+        <span>${isBn ? 'স্থায়ী Public URL তৈরি ও অন্য ব্রাউজারে ছবি দেখতে Dashboard → Storage → "01" Public চালু করুন এবং SQL Editor-এ RLS পলিসি রান করুন।' : 'Enable Public access on Bucket "01" and run the Storage RLS policy in SQL Editor for cross-browser Public URLs.'}</span>
       </div>
       <div style="display:flex; gap:6px; flex-wrap:wrap;">
         <button type="button" class="btn btn-primary btn-sm" onclick="copyStorageRlsSql()">📋 ${isBn ? 'SQL কপি করুন' : 'Copy SQL'}</button>
@@ -1416,15 +1453,12 @@ window.handleNewCustomerPhotoUpload = async function(inputEl) {
   const cName = (document.getElementById('new-cust-name')?.value || 'customer').trim();
   const res = await uploadImageToSupabaseStorage(file, 'customers', cName || 'new_customer');
   state.newCustomerUploading = false;
-  if (res.ok && res.publicUrl) {
-    state.newCustomerPhotoUrl = res.publicUrl;
-    if (res.storageFallback) {
-      showToast(state.lang === 'bn' ? 'Storage RLS সীমাবদ্ধতার কারণে ছবি সরাসরি ডাটাবেজে সংরক্ষণ করা হয়েছে!' : 'Saved photo directly in database (Storage RLS restricted)!', 'info');
-    } else {
-      showToast(state.lang === 'bn' ? 'গ্রাহকের ছবি Bucket 01-এ আপলোড হয়েছে!' : 'Photo uploaded to bucket 01!', 'success');
-    }
+  const validUrl = normalizeImageUrl(res.publicUrl);
+  if (res.ok && validUrl) {
+    state.newCustomerPhotoUrl = validUrl;
+    showToast(state.lang === 'bn' ? 'গ্রাহকের স্থায়ী Public URL তৈরি ও সংযুক্ত হয়েছে!' : 'Public photo URL ready!', 'success');
   } else {
-    showToast(res.error || 'Upload failed', 'error');
+    showToast(res.error || 'Storage upload failed', 'error');
   }
   render();
 };
@@ -1439,28 +1473,27 @@ window.uploadSelectedBannerCustomerPhoto = async function(inputEl) {
   updateSelectedCustomerBanner();
   const res = await uploadImageToSupabaseStorage(file, 'customers', cName);
   state.uploadingCustomerId = null;
-  if (res.ok && res.publicUrl) {
+  const validUrl = normalizeImageUrl(res.publicUrl);
+  if (res.ok && validUrl) {
     if (cust) {
-      cust.Image = res.publicUrl;
-      cust.customPhoto = res.publicUrl;
+      cust.Image = validUrl;
+      cust.customPhoto = '';
       saveJsonStorage(STORAGE_KEYS.CUSTOMERS, state.customers);
     }
-    const dbRes = await updateCustomerSalesImageInDb(cName, res.publicUrl);
+    const dbRes = await updateCustomerSalesImageInDb(cName, validUrl);
     if (!dbRes.ok) {
-      showToast(`${cName}-এর ছবি প্রস্তুত হয়েছে (লোকালে সেভ হয়েছে), তবে sales টেবিলে সেভ হয়নি: ${dbRes.error}`, 'error');
-    } else if (res.storageFallback) {
-      showToast(`${cName}-এর ছবি সরাসরি ডাটাবেজে সংরক্ষণ করা হয়েছে! (Storage RLS সক্রিয় করুন)`, 'info');
+      showToast(`${cName}-এর ছবি Bucket 01-এ আপলোড হয়েছে, তবে sales টেবিলে সেভ হয়নি: ${dbRes.error}`, 'error');
     } else {
-      showToast(`${cName}-এর ছবি সফলভাবে আপডেট হয়েছে!`, 'success');
-    }
-    if (res.storageFallback) {
-      render();
-      return;
+      showToast(`${cName}-এর স্থায়ী Public ছবির লিংক সফলভাবে আপডেট হয়েছে!`, 'success');
     }
     const grid = document.getElementById('pos-customer-grid');
     if (grid) grid.innerHTML = renderCustomerGridHtml();
   } else {
-    showToast(res.error || 'Upload failed', 'error');
+    showToast(res.error || 'Storage upload failed', 'error');
+    if (res.isRlsOrBucketError) {
+      render();
+      return;
+    }
   }
   updateSelectedCustomerBanner();
 };
@@ -1909,25 +1942,24 @@ window.uploadQuickProductPhoto = async function(prodId, inputEl) {
   renderProductsTableOnly();
   const upRes = await uploadImageToSupabaseStorage(file, 'products', `prod_${prodId}_${prod.name}`);
   state.uploadingProductId = null;
-  if (!upRes.ok || !upRes.publicUrl) {
-    showToast(upRes.error || 'Upload failed', 'error');
-    renderProductsTableOnly();
+  const validUrl = normalizeImageUrl(upRes.publicUrl);
+  if (!upRes.ok || !validUrl) {
+    showToast(upRes.error || 'Storage upload failed', 'error');
+    if (upRes.isRlsOrBucketError) {
+      render();
+    } else {
+      renderProductsTableOnly();
+    }
     return;
   }
-  prod.Image = upRes.publicUrl;
-  const dbRes = await updateProductImageInDb(prodId, upRes.publicUrl);
+  prod.Image = validUrl;
+  const dbRes = await updateProductImageInDb(prodId, validUrl);
   if (!dbRes.ok) {
-    showToast(`ছবি লোকালে সংরক্ষণ হয়েছে, তবে products টেবিলে সেভ হয়নি: ${dbRes.error}`, 'error');
-  } else if (upRes.storageFallback) {
-    showToast(`${cleanProductTitle(prod.name)}-এর ছবি সরাসরি ডাটাবেজে সংরক্ষণ হয়েছে!`, 'info');
+    showToast(`ছবি Bucket 01-এ আপলোড হয়েছে, তবে products টেবিলে সেভ হয়নি: ${dbRes.error}`, 'error');
   } else {
-    showToast(`${cleanProductTitle(prod.name)}-এর ছবি আপলোড ও সেভ হয়েছে!`, 'success');
+    showToast(`${cleanProductTitle(prod.name)}-এর ছবি Bucket 01 ও ডাটাবেজে সেভ হয়েছে!`, 'success');
   }
-  if (upRes.storageFallback) {
-    render();
-  } else {
-    renderProductsTableOnly();
-  }
+  renderProductsTableOnly();
 };
 
 window.renderProductsTableOnly = function() {
@@ -2323,17 +2355,14 @@ window.handleModalProductImageUpload = async function(inputEl) {
   const prodName = (document.getElementById('modal-prod-name')?.value || '').trim();
   const res = await uploadImageToSupabaseStorage(file, 'products', prodName || (state.editingProductId ? `prod_${state.editingProductId}` : 'product'));
   state.modalProductUploading = false;
-  if (res.ok && res.publicUrl) {
-    state.modalProductImage = res.publicUrl;
+  const validUrl = normalizeImageUrl(res.publicUrl);
+  if (res.ok && validUrl) {
+    state.modalProductImage = validUrl;
     const urlInput = document.getElementById('modal-prod-image-url');
-    if (urlInput) urlInput.value = res.publicUrl;
-    if (res.storageFallback) {
-      showToast(state.lang === 'bn' ? 'Storage RLS সীমাবদ্ধতার কারণে ছবি সরাসরি ডাটাবেজের জন্য প্রস্তুত হয়েছে!' : 'Image prepared directly for database!', 'info');
-    } else {
-      showToast(state.lang === 'bn' ? 'পণ্যের ছবি Bucket 01-এ আপলোড হয়েছে!' : 'Product photo uploaded!', 'success');
-    }
+    if (urlInput) urlInput.value = validUrl;
+    showToast(state.lang === 'bn' ? 'পণ্যের ছবি Bucket 01-এ আপলোড হয়েছে!' : 'Product photo uploaded!', 'success');
   } else {
-    showToast(res.error || 'Upload failed', 'error');
+    showToast(res.error || 'Storage upload failed', 'error');
   }
   refreshModalProductImagePreview();
 };
@@ -2462,19 +2491,18 @@ window.uploadCustomerPhoto = async function(custId, inputEl) {
   renderCustomerSettingsModal();
   const res = await uploadImageToSupabaseStorage(file, 'customers', cust.name || custId);
   state.uploadingCustomerId = null;
-  if (!res.ok || !res.publicUrl) {
-    showToast(res.error || 'Upload failed', 'error');
+  const validUrl = normalizeImageUrl(res.publicUrl);
+  if (!res.ok || !validUrl) {
+    showToast(res.error || 'Storage upload failed', 'error');
     renderCustomerSettingsModal();
     return;
   }
-  cust.Image = res.publicUrl;
-  cust.customPhoto = res.publicUrl;
+  cust.Image = validUrl;
+  cust.customPhoto = '';
   saveJsonStorage(STORAGE_KEYS.CUSTOMERS, state.customers);
-  const dbRes = await updateCustomerSalesImageInDb(cust.name, res.publicUrl);
+  const dbRes = await updateCustomerSalesImageInDb(cust.name, validUrl);
   if (!dbRes.ok) {
-    showToast(`${cust.name}-এর ছবি লোকালে সংরক্ষণ হয়েছে, তবে sales টেবিলে সেভ হয়নি: ${dbRes.error}`, 'error');
-  } else if (res.storageFallback) {
-    showToast(`${cust.name}-এর ছবি সরাসরি ডাটাবেজে সংরক্ষণ হয়েছে!`, 'info');
+    showToast(`${cust.name}-এর ছবি Bucket 01-এ আপলোড হয়েছে, তবে sales টেবিলে সেভ হয়নি: ${dbRes.error}`, 'error');
   } else {
     showToast(`${cust.name}-এর ছবি Bucket 01 ও sales.Image-এ আপডেট হয়েছে!`, 'success');
   }
