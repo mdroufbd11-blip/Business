@@ -1153,7 +1153,7 @@ window.loadState = async function() {
 
   try {
     const [prodRes, salesRes, custRes] = await Promise.all([
-      supabaseClient.from('products').select('*').order('id', { ascending: true }),
+      supabaseClient.from('public\_products').select('*').order('id', { ascending: true }),
       supabaseClient.from('sales').select('*').order('date', { ascending: false }),
       supabaseClient.from('customers').select('*'),
     ]);
