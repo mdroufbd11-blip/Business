@@ -393,13 +393,43 @@ function showToast(message, type) {
   toast.style.cssText = `background:${bg}; color:#fff; padding:12px 18px; border-radius:12px; font-weight:700; box-shadow:0 10px 25px rgba(0,0,0,0.22); max-width:360px; font-size:0.95rem; transition:opacity 0.25s ease;`;
   toast.textContent = message;
   box.appendChild(toast);
+  const delayMs = type === 'error' ? 5800 : 3200;
   setTimeout(() => {
     toast.style.opacity = '0';
     setTimeout(() => toast.remove(), 260);
-  }, 3200);
+  }, delayMs);
 }
 
 // ----------------- DATA NORMALIZATION & SUPABASE SYNC -----------------
+let detectedProductCols = null;
+
+function recordProductColumns(rows) {
+  if (Array.isArray(rows) && rows.length > 0 && rows[0] && typeof rows[0] === 'object') {
+    const next = new Set(detectedProductCols ? Array.from(detectedProductCols) : []);
+    Object.keys(rows[0]).forEach((k) => next.add(k));
+    detectedProductCols = next;
+  }
+}
+
+function getPreferredProductImageCol() {
+  if (detectedProductCols && detectedProductCols.size > 0) {
+    const found = ['Image', 'image', 'image_url', 'photo_url'].find((k) => detectedProductCols.has(k));
+    if (found) return found;
+  }
+  return 'Image';
+}
+
+function getPreferredMinStockCol() {
+  if (detectedProductCols && detectedProductCols.size > 0) {
+    const found = ['minStockAlert', 'min_stock_alert'].find((k) => detectedProductCols.has(k));
+    if (found) return found;
+  }
+  return 'minStockAlert';
+}
+
+const PRODUCT_SCHEMA_CACHE_HINT =
+  'Supabase products টেবিলে "Image" কলামটি schema cache-এ পাওয়া যাচ্ছে না। SQL Editor-এ Run করুন: ALTER TABLE public.products ADD COLUMN IF NOT EXISTS "Image" TEXT; NOTIFY pgrst, \'reload schema\';';
+
 function normalizeProduct(raw) {
   return {
     id: Number(raw.id),
@@ -410,7 +440,7 @@ function normalizeProduct(raw) {
     unit: String(raw.unit || 'পিস'),
     stock: Number(raw.stock ?? 0),
     minStockAlert: Number(raw.minStockAlert ?? raw.min_stock_alert ?? 15),
-    Image: normalizeImageUrl(raw.Image ?? raw.image),
+    Image: normalizeImageUrl(raw.Image ?? raw.image ?? raw.image_url ?? raw.photo_url),
   };
 }
 
@@ -749,6 +779,7 @@ window.loadState = async function() {
         if (fs.id && img) cachedSaleImgMap[String(fs.id)] = img;
       });
 
+      recordProductColumns(prodRes.data);
       state.products = (prodRes.data || [])
         .map((row) => {
           const p = normalizeProduct(row);
@@ -835,43 +866,124 @@ function getProductByTitle(title) {
 async function saveProductToDb(product) {
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (!supabaseClient) return { ok: false, error: 'Offline mode' };
+
+  const cleanImage = normalizeImageUrl(product.Image) || null;
+  const imgCol = getPreferredProductImageCol();
+  const minStockCol = getPreferredMinStockCol();
+
+  const payload = {
+    id: product.id,
+    name: product.name,
+    category: product.category,
+    buy_price: Number(product.buy_price) || 0,
+    sell_price: Number(product.sell_price) || 0,
+    unit: product.unit,
+    stock: Number(product.stock) || 0,
+  };
+  payload[minStockCol] = Number(product.minStockAlert) || 15;
+  payload[imgCol] = cleanImage;
+
+  const triedImgCols = new Set([imgCol]);
+  const triedMinCols = new Set([minStockCol]);
+  const imgCandidates = ['Image', 'image', 'image_url', 'photo_url'];
+  const minCandidates = ['minStockAlert', 'min_stock_alert'];
+
   try {
-    const payload = {
-      id: product.id,
-      name: product.name,
-      category: product.category,
-      buy_price: Number(product.buy_price) || 0,
-      sell_price: Number(product.sell_price) || 0,
-      unit: product.unit,
-      stock: Number(product.stock) || 0,
-      minStockAlert: Number(product.minStockAlert) || 15,
-      Image: normalizeImageUrl(product.Image) || null,
-    };
-    let res = await supabaseClient.from('products').upsert([payload]);
-    if (res.error) {
-      const msg = (res.error.message || '').toLowerCase();
-      if (res.error.code === 'PGRST204' || res.error.code === '42703' || msg.includes('image') || msg.includes('column')) {
-        const fallbackPayload = Object.assign({}, payload);
-        delete fallbackPayload.Image;
-        res = await supabaseClient.from('products').upsert([fallbackPayload]);
+    let res = await supabaseClient.from('products').upsert([payload]).select();
+
+    for (let attempt = 0; attempt < 5 && res.error; attempt++) {
+      const code = res.error.code || '';
+      const errMsg = res.error.message || '';
+      const lower = errMsg.toLowerCase();
+      const isColErr = code === 'PGRST204' || code === '42703' || lower.includes('schema cache') || lower.includes('column');
+      if (!isColErr) break;
+
+      const missing = extractMissingCustomerColumn(errMsg);
+      if (missing && imgCandidates.includes(missing) && (missing in payload)) {
+        delete payload[missing];
+        const nextImg = imgCandidates.find((c) => !triedImgCols.has(c));
+        if (nextImg) {
+          triedImgCols.add(nextImg);
+          payload[nextImg] = cleanImage;
+          res = await supabaseClient.from('products').upsert([payload]).select();
+          continue;
+        }
+        if (cleanImage) {
+          return { ok: false, error: PRODUCT_SCHEMA_CACHE_HINT };
+        }
+        res = await supabaseClient.from('products').upsert([payload]).select();
+        continue;
       }
+
+      if (missing && minCandidates.includes(missing) && (missing in payload)) {
+        delete payload[missing];
+        const nextMin = minCandidates.find((c) => !triedMinCols.has(c));
+        if (nextMin) {
+          triedMinCols.add(nextMin);
+          payload[nextMin] = Number(product.minStockAlert) || 15;
+        }
+        res = await supabaseClient.from('products').upsert([payload]).select();
+        continue;
+      }
+
+      if (missing && (missing in payload)) {
+        delete payload[missing];
+        res = await supabaseClient.from('products').upsert([payload]).select();
+        continue;
+      }
+      break;
     }
+
     if (res.error) return { ok: false, error: res.error.message };
+    if (Array.isArray(res.data) && res.data.length > 0) recordProductColumns(res.data);
     state.syncMode = 'supabase';
     return { ok: true };
   } catch (err) {
-    return { ok: false, error: err.message || 'Network error' };
+    return { ok: false, error: (err && err.message) || 'Network error' };
   }
 }
 
-async function updateProductImageInDb(prodId, imageUrl) {
+async function updateProductImageInDb(prodId, imageUrl, fallbackProd) {
   const cleanUrl = normalizeImageUrl(imageUrl) || null;
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (!supabaseClient) return { ok: true, localOnly: true };
+
+  const preferred = getPreferredProductImageCol();
+  const candidates = Array.from(new Set([preferred, 'Image', 'image', 'image_url', 'photo_url']));
+
   try {
-    const { error } = await supabaseClient.from('products').update({ Image: cleanUrl }).eq('id', prodId);
-    if (error) return { ok: false, error: error.message };
-    return { ok: true };
+    for (let i = 0; i < candidates.length; i++) {
+      const col = candidates[i];
+      const patch = {};
+      patch[col] = cleanUrl;
+      const res = await supabaseClient.from('products').update(patch).eq('id', prodId).select();
+
+      if (res.error) {
+        const code = res.error.code || '';
+        const msg = res.error.message || '';
+        const lower = msg.toLowerCase();
+        if (code === 'PGRST204' || code === '42703' || lower.includes('schema cache') || (lower.includes('column') && lower.includes(col.toLowerCase()))) {
+          continue;
+        }
+        if (code === '42501' || lower.includes('row-level security')) {
+          return { ok: false, error: `products টেবিলে RLS পলিসি ব্লক করেছে (UPDATE): ${msg}` };
+        }
+        return { ok: false, error: msg };
+      }
+
+      if (Array.isArray(res.data) && res.data.length > 0) {
+        recordProductColumns(res.data);
+        return { ok: true };
+      }
+
+      const targetProd = fallbackProd || (state.products || []).find((p) => p.id === prodId);
+      if (targetProd) {
+        return await saveProductToDb(Object.assign({}, targetProd, { Image: cleanUrl || '' }));
+      }
+      return { ok: true };
+    }
+
+    return { ok: false, error: PRODUCT_SCHEMA_CACHE_HINT };
   } catch (err) {
     return { ok: false, error: (err && err.message) || 'Network error' };
   }
@@ -2239,11 +2351,11 @@ window.uploadQuickProductPhoto = async function(prodId, inputEl) {
     return;
   }
   prod.Image = validUrl;
-  const dbRes = await updateProductImageInDb(prodId, validUrl);
+  const dbRes = await updateProductImageInDb(prodId, validUrl, prod);
   if (!dbRes.ok) {
     showToast(`ছবি Bucket 01-এ আপলোড হয়েছে, তবে products টেবিলে সেভ হয়নি: ${dbRes.error}`, 'error');
   } else {
-    showToast(`${cleanProductTitle(prod.name)}-এর ছবি Bucket 01 ও ডাটাবেজে সেভ হয়েছে!`, 'success');
+    showToast(`${cleanProductTitle(prod.name)}-এর ছবি Bucket 01 ও products.Image-এ সেভ হয়েছে!`, 'success');
   }
   renderProductsTableOnly();
 };
@@ -2260,7 +2372,7 @@ window.quickRestockItem = async function(prodId, qty) {
   const prod = state.products.find((p) => p.id === prodId);
   if (!prod) return;
   prod.stock += qty;
-  await saveProductToDb(prod);
+  await updateProductStockInDb(prod.id, prod.stock);
   showToast(`${cleanProductTitle(prod.name)} +${qty} ${prod.unit}`, 'success');
   render();
 };
@@ -2362,7 +2474,7 @@ window.revertSaleRecord = async function(saleId) {
   if (!sale) return;
   for (const it of sale.items || []) {
     const prod = state.products.find((p) => p.id === it.productId);
-    if (prod) { prod.stock += Number(it.quantity || 0); await saveProductToDb(prod); }
+    if (prod) { prod.stock += Number(it.quantity || 0); await updateProductStockInDb(prod.id, prod.stock); }
   }
   state.sales = state.sales.filter((s) => s.id !== String(saleId));
   await deleteSaleFromDb(saleId);
@@ -2694,6 +2806,7 @@ window.closeProductModal = () => {
 
 window.handleSaveProductModal = async function(e) {
   e.preventDefault();
+  if (state.modalProductUploading || state.isSavingProductModal) return;
   const name = document.getElementById('modal-prod-name').value.trim();
   if (!name) return;
   const rawImgUrl = document.getElementById('modal-prod-image-url')?.value;
@@ -2708,19 +2821,36 @@ window.handleSaveProductModal = async function(e) {
     minStockAlert: parseFloat(document.getElementById('modal-prod-alert').value) || 20,
     Image: finalImg || '',
   };
-  let savedProd = null;
-  if (state.editingProductId) {
-    const existing = state.products.find((p) => p.id === state.editingProductId);
-    if (existing) { Object.assign(existing, payload); savedProd = existing; }
-  } else {
-    const nextId = state.products.length > 0 ? Math.max(...state.products.map((p) => p.id)) + 1 : 1;
-    savedProd = Object.assign({ id: nextId }, payload);
-    state.products.push(savedProd);
+  const existing = state.editingProductId
+    ? state.products.find((p) => p.id === state.editingProductId)
+    : null;
+  const nextId = existing
+    ? existing.id
+    : (state.products.length > 0 ? Math.max(...state.products.map((p) => p.id)) + 1 : 1);
+  const candidateProd = Object.assign({}, existing || {}, { id: nextId }, payload);
+
+  const submitBtn = document.querySelector('#product-modal-overlay button[type="submit"]');
+  state.isSavingProductModal = true;
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const dbRes = await saveProductToDb(candidateProd);
+    if (!dbRes.ok) {
+      showToast(dbRes.error || 'Supabase products টেবিলে সেভ হয়নি!', 'error');
+      return;
+    }
+    if (existing) {
+      Object.assign(existing, payload);
+    } else {
+      state.products.push(candidateProd);
+    }
+    saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
+    closeProductModal();
+    showToast(state.lang === 'bn' ? 'পণ্য সংরক্ষণ সম্পন্ন হয়েছে!' : 'Product saved!', 'success');
+    render();
+  } finally {
+    state.isSavingProductModal = false;
+    if (submitBtn) submitBtn.disabled = false;
   }
-  if (savedProd) await saveProductToDb(savedProd);
-  closeProductModal();
-  showToast(state.lang === 'bn' ? 'পণ্য সংরক্ষণ সম্পন্ন হয়েছে!' : 'Product saved!', 'success');
-  render();
 };
 
 window.openCustomerSettingsModal = function(targetCustId) {
