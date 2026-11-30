@@ -18,7 +18,20 @@ const STORAGE_RLS_FIX_SQL = [
   'DROP POLICY IF EXISTS "Public insert bucket 01" ON storage.objects;',
   'DROP POLICY IF EXISTS "Public update bucket 01" ON storage.objects;',
   'DROP POLICY IF EXISTS "Allow all bucket 01" ON storage.objects;',
-  'CREATE POLICY "Allow all bucket 01" ON storage.objects FOR ALL TO anon, authenticated, public USING (bucket_id = \'01\') WITH CHECK (bucket_id = \'01\');',
+  'DROP POLICY IF EXISTS "Bucket 01 select" ON storage.objects;',
+  'DROP POLICY IF EXISTS "Bucket 01 insert" ON storage.objects;',
+  'DROP POLICY IF EXISTS "Bucket 01 update" ON storage.objects;',
+  'DROP POLICY IF EXISTS "Bucket 01 delete" ON storage.objects;',
+  `CREATE POLICY "Bucket 01 select" ON storage.objects FOR SELECT TO anon, authenticated USING (bucket_id = '01');`,
+  `CREATE POLICY "Bucket 01 insert" ON storage.objects FOR INSERT TO anon, authenticated WITH CHECK (bucket_id = '01');`,
+  `CREATE POLICY "Bucket 01 update" ON storage.objects FOR UPDATE TO anon, authenticated USING (bucket_id = '01') WITH CHECK (bucket_id = '01');`,
+  `CREATE POLICY "Bucket 01 delete" ON storage.objects FOR DELETE TO anon, authenticated USING (bucket_id = '01');`,
+  'DROP POLICY IF EXISTS "Bucket 01 read" ON storage.buckets;',
+  `CREATE POLICY "Bucket 01 read" ON storage.buckets FOR SELECT TO anon, authenticated USING (id = '01');`,
+  'DROP POLICY IF EXISTS "Allow public read/write on products" ON public.products;',
+  'CREATE POLICY "Allow public read/write on products" ON public.products FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);',
+  'ALTER TABLE public.products ADD COLUMN IF NOT EXISTS "Image" TEXT;',
+  "NOTIFY pgrst, 'reload schema';",
 ].join('\n');
 
 function normalizeImageUrl(val) {
@@ -430,39 +443,83 @@ function getPreferredMinStockCol() {
 const PRODUCT_SCHEMA_CACHE_HINT =
   'Supabase products টেবিলে "Image" কলামটি schema cache-এ পাওয়া যাচ্ছে না। SQL Editor-এ Run করুন: ALTER TABLE public.products ADD COLUMN IF NOT EXISTS "Image" TEXT; NOTIFY pgrst, \'reload schema\';';
 
+function toSafeNumber(raw, fallback) {
+  const fb = typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : 0;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : fb;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return fb;
+    const parsed = parseFloat(trimmed);
+    return Number.isFinite(parsed) ? parsed : fb;
+  }
+  return fb;
+}
+
+function toSafeIntId(raw, fallback) {
+  const fb = typeof fallback === 'number' && Number.isSafeInteger(fallback) ? fallback : 0;
+  if (typeof raw === 'number') {
+    const t = Math.trunc(raw);
+    return Number.isSafeInteger(t) && t > 0 ? t : fb;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+(\.\d+)?$/.test(trimmed)) return fb;
+    const parsed = parseInt(trimmed, 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fb;
+  }
+  return fb;
+}
+
+async function resolveNextNumericTableId(tableName) {
+  if (supabaseClient) {
+    try {
+      const { data } = await supabaseClient.from(tableName).select('id').limit(500);
+      if (Array.isArray(data) && data.length > 0) {
+        const nums = data.map((r) => toSafeIntId(r.id, 0)).filter((n) => n > 0);
+        if (nums.length > 0) return Math.max(...nums) + 1;
+      }
+    } catch (e) {}
+  }
+  return Math.floor(Date.now() % 2147483647) || 1;
+}
+
 function normalizeProduct(raw) {
+  const r = raw || {};
   return {
-    id: Number(raw.id),
-    name: String(raw.name || ''),
-    category: String(raw.category || 'অন্যান্য'),
-    buy_price: Number(raw.buy_price ?? raw.buyPrice ?? 0),
-    sell_price: Number(raw.sell_price ?? raw.sellPrice ?? 0),
-    unit: String(raw.unit || 'পিস'),
-    stock: Number(raw.stock ?? 0),
-    minStockAlert: Number(raw.minStockAlert ?? raw.min_stock_alert ?? 15),
-    Image: normalizeImageUrl(raw.Image ?? raw.image ?? raw.image_url ?? raw.photo_url),
+    id: toSafeIntId(r.id, 1),
+    name: String(r.name || ''),
+    category: String(r.category || 'অন্যান্য'),
+    buy_price: Math.max(0, toSafeNumber(r.buy_price ?? r.buyPrice, 0)),
+    sell_price: Math.max(0, toSafeNumber(r.sell_price ?? r.sellPrice, 0)),
+    unit: String(r.unit || 'পিস'),
+    stock: Math.max(0, toSafeNumber(r.stock, 0)),
+    minStockAlert: Math.max(1, toSafeIntId(r.minStockAlert ?? r.min_stock_alert, 15)),
+    Image: normalizeImageUrl(r.Image ?? r.image ?? r.image_url ?? r.photo_url),
   };
 }
 
 function normalizeSale(raw) {
+  const r = raw || {};
   let items = [];
-  if (Array.isArray(raw.items)) items = raw.items;
-  else if (typeof raw.items === 'string') {
-    try { const parsed = JSON.parse(raw.items); if (Array.isArray(parsed)) items = parsed; } catch (e) {}
+  if (Array.isArray(r.items)) items = r.items;
+  else if (typeof r.items === 'string') {
+    try { const parsed = JSON.parse(r.items); if (Array.isArray(parsed)) items = parsed; } catch (e) {}
   }
-  const totalAmount = Number(raw.totalAmount ?? raw.total_amount ?? 0);
-  const discount = Number(raw.discount ?? 0);
-  const netPayable = Number(raw.netPayable ?? raw.net_payable ?? Math.max(0, totalAmount - discount));
-  const paidAmount = Number(raw.paidAmount ?? raw.paid_amount ?? netPayable);
-  const dueAmount = Number(raw.dueAmount ?? raw.due_amount ?? Math.max(0, netPayable - paidAmount));
-  const totalCost = Number(raw.totalCost ?? raw.total_cost ?? 0);
-  const profit = Number(raw.profit ?? (netPayable - totalCost));
+  const totalAmount = toSafeNumber(r.totalAmount ?? r.total_amount, 0);
+  const discount = toSafeNumber(r.discount, 0);
+  const netPayable = toSafeNumber(r.netPayable ?? r.net_payable, Math.max(0, totalAmount - discount));
+  const paidAmount = toSafeNumber(r.paidAmount ?? r.paid_amount, netPayable);
+  const dueAmount = toSafeNumber(r.dueAmount ?? r.due_amount, Math.max(0, netPayable - paidAmount));
+  const totalCost = toSafeNumber(r.totalCost ?? r.total_cost, 0);
+  const profit = toSafeNumber(r.profit, netPayable - totalCost);
   return {
-    id: String(raw.id),
-    memoNo: String(raw.memoNo ?? raw.memo_no ?? ('MEMO-' + String(raw.id).slice(-4))),
-    customerName: String(raw.customerName ?? raw.customer_name ?? 'অজানা কাস্টমার'),
-    customerPhone: String(raw.customerPhone ?? raw.customer_phone ?? raw.phone ?? ''),
-    Image: normalizeImageUrl(raw.Image ?? raw.image),
+    id: String(r.id),
+    memoNo: String(r.memoNo ?? r.memo_no ?? ('MEMO-' + String(r.id).slice(-4))),
+    customerName: String(r.customerName ?? r.customer_name ?? 'অজানা কাস্টমার'),
+    customerPhone: String(r.customerPhone ?? r.customer_phone ?? r.phone ?? ''),
+    Image: normalizeImageUrl(r.Image ?? r.image),
     items,
     totalAmount,
     totalCost,
@@ -471,19 +528,27 @@ function normalizeSale(raw) {
     netPayable,
     paidAmount,
     dueAmount,
-    paymentMethod: String(raw.paymentMethod ?? raw.payment_method ?? 'ক্যাশ (Cash)'),
-    date: String(raw.date || getLocalDateTimeForDate(getLocalDateKey())),
-    note: String(raw.note || ''),
+    paymentMethod: String(r.paymentMethod ?? r.payment_method ?? 'ক্যাশ (Cash)'),
+    date: String(r.date || getLocalDateTimeForDate(getLocalDateKey())),
+    note: String(r.note || ''),
   };
 }
 
 let detectedCustomerCols = null;
+let detectedCustomerIdIsNumeric = false;
 
 function recordCustomerColumns(rows) {
   if (Array.isArray(rows) && rows.length > 0 && rows[0] && typeof rows[0] === 'object') {
+    const first = rows[0];
     const next = new Set(detectedCustomerCols ? Array.from(detectedCustomerCols) : []);
-    Object.keys(rows[0]).forEach((k) => next.add(k));
+    Object.keys(first).forEach((k) => next.add(k));
     detectedCustomerCols = next;
+    if (
+      typeof first.id === 'number' ||
+      (typeof first.id === 'string' && /^\d+$/.test(first.id.trim()))
+    ) {
+      detectedCustomerIdIsNumeric = true;
+    }
   }
 }
 
@@ -536,10 +601,15 @@ function buildAdaptiveCustomerPayload(cust, includeId) {
   const cleanName = String(cust.name || '').trim();
   const cleanShop = String(cust.shopName || '').trim() || 'নিয়মিত ক্রেতা';
   const cleanPhone = String(cust.phone || '').trim();
+  const rawCustId = String(cust.id || '').trim();
+  const isNumericId = /^\d+$/.test(rawCustId);
+  const allowId = includeId && Boolean(rawCustId) && (!detectedCustomerIdIsNumeric || isNumericId);
 
   if (detectedCustomerCols && detectedCustomerCols.size > 0) {
     const payload = {};
-    if (includeId && cust.id && detectedCustomerCols.has('id')) payload.id = cust.id;
+    if (allowId && detectedCustomerCols.has('id')) {
+      payload.id = detectedCustomerIdIsNumeric ? toSafeIntId(rawCustId, 0) : rawCustId;
+    }
     const nameCol = ['name', 'customerName', 'customer_name', 'full_name'].find((k) => detectedCustomerCols.has(k));
     if (nameCol) payload[nameCol] = cleanName;
     const shopCol = ['shopName', 'shop_name', 'shop', 'business_name'].find((k) => detectedCustomerCols.has(k));
@@ -557,7 +627,9 @@ function buildAdaptiveCustomerPayload(cust, includeId) {
     phone: cleanPhone,
     Image: cleanImage,
   };
-  if (includeId && cust.id) base.id = cust.id;
+  if (allowId) {
+    base.id = detectedCustomerIdIsNumeric ? toSafeIntId(rawCustId, 0) : rawCustId;
+  }
   return base;
 }
 
@@ -633,6 +705,9 @@ async function insertCustomerToDb(cust) {
       const msg = res.error.message || '';
       const lower = msg.toLowerCase();
       if (code === '22P02' && 'id' in payload) {
+        if (lower.includes('bigint') || lower.includes('integer')) {
+          detectedCustomerIdIsNumeric = true;
+        }
         const clone = Object.assign({}, payload);
         delete clone.id;
         payload = clone;
@@ -640,10 +715,24 @@ async function insertCustomerToDb(cust) {
         continue;
       }
       if ((code === '23502' || lower.includes('null value in column "id"')) && !('id' in payload)) {
-        payload = Object.assign({}, payload, { id: cust.id || generateFallbackUuid() });
+        if (detectedCustomerIdIsNumeric) {
+          const nextNumId = await resolveNextNumericTableId('customers');
+          payload = Object.assign({}, payload, { id: nextNumId });
+          res = await supabaseClient.from('customers').insert([payload]).select();
+          continue;
+        }
+        const fallbackTextId = cust.id && !detectedCustomerIdIsNumeric ? cust.id : generateFallbackUuid();
+        payload = Object.assign({}, payload, { id: fallbackTextId });
         res = await supabaseClient.from('customers').insert([payload]).select();
         if (res.error && res.error.code === '22P02') {
-          payload = Object.assign({}, payload, { id: generateFallbackUuid() });
+          const lower2 = (res.error.message || '').toLowerCase();
+          if (lower2.includes('bigint') || lower2.includes('integer')) {
+            detectedCustomerIdIsNumeric = true;
+            const nextNumId = await resolveNextNumericTableId('customers');
+            payload = Object.assign({}, payload, { id: nextNumId });
+          } else {
+            payload = Object.assign({}, payload, { id: generateFallbackUuid() });
+          }
           res = await supabaseClient.from('customers').insert([payload]).select();
         }
         continue;
@@ -694,7 +783,14 @@ async function updateCustomerInDb(cust, previousName) {
   }
 
   try {
-    let res = await runUpdate('id', cust.id);
+    const canMatchById = Boolean(cust.id) && (!detectedCustomerIdIsNumeric || /^\d+$/.test(String(cust.id).trim()));
+    let res = canMatchById ? await runUpdate('id', cust.id) : { data: [], error: null };
+    if (res.error && res.error.code === '22P02') {
+      const lowerErr = (res.error.message || '').toLowerCase();
+      if (lowerErr.includes('bigint') || lowerErr.includes('integer')) {
+        detectedCustomerIdIsNumeric = true;
+      }
+    }
     const notMatched = (res.error && res.error.code === '22P02') || (!res.error && (!res.data || res.data.length === 0));
     if (notMatched) {
       const nameCol = (detectedCustomerCols && ['name', 'customerName', 'customer_name', 'full_name'].find((k) => detectedCustomerCols.has(k))) || 'name';
@@ -871,16 +967,25 @@ async function saveProductToDb(product) {
   const imgCol = getPreferredProductImageCol();
   const minStockCol = getPreferredMinStockCol();
 
+  let safeId = toSafeIntId(product.id, 0);
+  if (safeId <= 0) {
+    safeId = await resolveNextNumericTableId('products');
+  }
+  let safeBuy = Math.max(0, toSafeNumber(product.buy_price, 0));
+  let safeSell = Math.max(0, toSafeNumber(product.sell_price, 0));
+  let safeStock = Math.max(0, toSafeNumber(product.stock, 0));
+  let safeMinAlert = Math.max(1, Math.round(toSafeNumber(product.minStockAlert, 15)));
+
   const payload = {
-    id: product.id,
-    name: product.name,
-    category: product.category,
-    buy_price: Number(product.buy_price) || 0,
-    sell_price: Number(product.sell_price) || 0,
-    unit: product.unit,
-    stock: Number(product.stock) || 0,
+    id: safeId,
+    name: String(product.name || '').trim(),
+    category: String(product.category || 'অন্যান্য'),
+    buy_price: safeBuy,
+    sell_price: safeSell,
+    unit: String(product.unit || 'পিস'),
+    stock: safeStock,
   };
-  payload[minStockCol] = Number(product.minStockAlert) || 15;
+  payload[minStockCol] = safeMinAlert;
   payload[imgCol] = cleanImage;
 
   const triedImgCols = new Set([imgCol]);
@@ -891,10 +996,37 @@ async function saveProductToDb(product) {
   try {
     let res = await supabaseClient.from('products').upsert([payload]).select();
 
-    for (let attempt = 0; attempt < 5 && res.error; attempt++) {
+    for (let attempt = 0; attempt < 6 && res.error; attempt++) {
       const code = res.error.code || '';
       const errMsg = res.error.message || '';
       const lower = errMsg.toLowerCase();
+
+      if (code === '22P02' || lower.includes('invalid input syntax for type bigint') || lower.includes('invalid input syntax for type integer')) {
+        safeBuy = Math.round(safeBuy);
+        safeSell = Math.round(safeSell);
+        safeStock = Math.round(safeStock);
+        safeMinAlert = Math.round(safeMinAlert);
+        payload.buy_price = safeBuy;
+        payload.sell_price = safeSell;
+        payload.stock = safeStock;
+        minCandidates.forEach((mk) => {
+          if (mk in payload) payload[mk] = safeMinAlert;
+        });
+        if (lower.includes('uuid') && 'id' in payload) {
+          delete payload.id;
+        } else {
+          payload.id = toSafeIntId(payload.id, safeId);
+        }
+        res = await supabaseClient.from('products').upsert([payload]).select();
+        continue;
+      }
+
+      if ((code === '23502' || lower.includes('null value in column "id"')) && !('id' in payload)) {
+        payload.id = await resolveNextNumericTableId('products');
+        res = await supabaseClient.from('products').upsert([payload]).select();
+        continue;
+      }
+
       const isColErr = code === 'PGRST204' || code === '42703' || lower.includes('schema cache') || lower.includes('column');
       if (!isColErr) break;
 
@@ -920,7 +1052,7 @@ async function saveProductToDb(product) {
         const nextMin = minCandidates.find((c) => !triedMinCols.has(c));
         if (nextMin) {
           triedMinCols.add(nextMin);
-          payload[nextMin] = Number(product.minStockAlert) || 15;
+          payload[nextMin] = safeMinAlert;
         }
         res = await supabaseClient.from('products').upsert([payload]).select();
         continue;
@@ -934,8 +1066,22 @@ async function saveProductToDb(product) {
       break;
     }
 
-    if (res.error) return { ok: false, error: res.error.message };
-    if (Array.isArray(res.data) && res.data.length > 0) recordProductColumns(res.data);
+    if (res.error) {
+      const code = res.error.code || '';
+      const msg = res.error.message || '';
+      if (code === '42501' || msg.toLowerCase().includes('row-level security')) {
+        return {
+          ok: false,
+          error: `products টেবিলে RLS পলিসি ব্লক করেছে (INSERT/UPDATE)। SQL Editor থেকে "Allow public read/write on products" পলিসি চালু করুন: ${msg}`,
+        };
+      }
+      return { ok: false, error: msg };
+    }
+    if (Array.isArray(res.data) && res.data.length > 0) {
+      recordProductColumns(res.data);
+      state.syncMode = 'supabase';
+      return { ok: true, product: normalizeProduct(res.data[0]) };
+    }
     state.syncMode = 'supabase';
     return { ok: true };
   } catch (err) {
@@ -944,6 +1090,10 @@ async function saveProductToDb(product) {
 }
 
 async function updateProductImageInDb(prodId, imageUrl, fallbackProd) {
+  const safeProdId = toSafeIntId(prodId, 0);
+  if (safeProdId <= 0) {
+    return { ok: false, error: 'পণ্যের ID সঠিক সংখ্যা (bigint) নয়।' };
+  }
   const cleanUrl = normalizeImageUrl(imageUrl) || null;
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (!supabaseClient) return { ok: true, localOnly: true };
@@ -956,7 +1106,7 @@ async function updateProductImageInDb(prodId, imageUrl, fallbackProd) {
       const col = candidates[i];
       const patch = {};
       patch[col] = cleanUrl;
-      const res = await supabaseClient.from('products').update(patch).eq('id', prodId).select();
+      const res = await supabaseClient.from('products').update(patch).eq('id', safeProdId).select();
 
       if (res.error) {
         const code = res.error.code || '';
@@ -976,9 +1126,9 @@ async function updateProductImageInDb(prodId, imageUrl, fallbackProd) {
         return { ok: true };
       }
 
-      const targetProd = fallbackProd || (state.products || []).find((p) => p.id === prodId);
+      const targetProd = fallbackProd || (state.products || []).find((p) => p.id === safeProdId);
       if (targetProd) {
-        return await saveProductToDb(Object.assign({}, targetProd, { Image: cleanUrl || '' }));
+        return await saveProductToDb(Object.assign({}, targetProd, { id: safeProdId, Image: cleanUrl || '' }));
       }
       return { ok: true };
     }
@@ -1009,8 +1159,15 @@ async function updateCustomerSalesImageInDb(customerName, imageUrl) {
 async function updateProductStockInDb(prodId, newStock) {
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (!supabaseClient) return { ok: false };
+  const safeProdId = toSafeIntId(prodId, 0);
+  if (safeProdId <= 0) return { ok: false, error: 'পণ্যের ID সঠিক সংখ্যা (bigint) নয়।' };
+  const safeStock = Math.max(0, toSafeNumber(newStock, 0));
   try {
-    const { error } = await supabaseClient.from('products').update({ stock: newStock }).eq('id', prodId);
+    let { error } = await supabaseClient.from('products').update({ stock: safeStock }).eq('id', safeProdId);
+    if (error && (error.code === '22P02' || (error.message || '').toLowerCase().includes('bigint') || (error.message || '').toLowerCase().includes('integer'))) {
+      const retry = await supabaseClient.from('products').update({ stock: Math.round(safeStock) }).eq('id', safeProdId);
+      error = retry.error;
+    }
     if (error) return { ok: false, error: error.message };
     return { ok: true };
   } catch (err) {
@@ -1021,7 +1178,9 @@ async function updateProductStockInDb(prodId, newStock) {
 async function deleteProductFromDb(prodId) {
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (!supabaseClient) return;
-  try { await supabaseClient.from('products').delete().eq('id', prodId); } catch (e) {}
+  const safeProdId = toSafeIntId(prodId, 0);
+  if (safeProdId <= 0) return;
+  try { await supabaseClient.from('products').delete().eq('id', safeProdId); } catch (e) {}
 }
 
 function generateFallbackUuid() {
@@ -1080,10 +1239,16 @@ async function insertSaleToDb(saleRecord) {
     note: saleRecord.note || '',
   };
 
+  const summaryCategory = Array.from(new Set((saleRecord.items || []).map((it) => it.category))).join(', ');
   const extendedPayload = Object.assign({}, corePayload, {
     phone: saleRecord.customerPhone || '',
-    quantity: Number(totalQty.toFixed(2)),
+    quantity: toSafeNumber(totalQty.toFixed(2), 0),
+    productId: (saleRecord.items || []).length === 1 ? (toSafeIntId(saleRecord.items[0].productId, 0) || null) : null,
     productName: summaryNames,
+    category: summaryCategory,
+    unit: (saleRecord.items || []).length === 1 ? saleRecord.items[0].unit : 'মিশ্র',
+    buyPrice: (saleRecord.items || []).length === 1 ? toSafeNumber(saleRecord.items[0].buyPrice, 0) : null,
+    sellPrice: (saleRecord.items || []).length === 1 ? toSafeNumber(saleRecord.items[0].sellPrice, 0) : null,
   });
 
   try {
@@ -1114,8 +1279,12 @@ async function insertSaleToDb(saleRecord) {
         errMsg.includes('null value in column "id"');
 
       if (isPkOrNullIdIssue) {
-        const fallbackId = await resolveNextFallbackSaleId();
+        let fallbackId = await resolveNextFallbackSaleId();
         res = await supabaseClient.from('sales').insert([Object.assign({}, activePayload, { id: fallbackId })]).select();
+        if (res.error && res.error.code === '22P02') {
+          fallbackId = await resolveNextNumericTableId('sales');
+          res = await supabaseClient.from('sales').insert([Object.assign({}, activePayload, { id: fallbackId })]).select();
+        }
         if (res.error && res.error.code === '23505') {
           const secondId = typeof fallbackId === 'number' ? fallbackId + 1 : generateFallbackUuid();
           res = await supabaseClient.from('sales').insert([Object.assign({}, activePayload, { id: secondId })]).select();
@@ -1278,8 +1447,9 @@ async function uploadImageToSupabaseStorage(file, folder, recordKey) {
         contentType: contentType,
       });
 
-    // Retry at bucket root without folder if subfolder path triggers 400
-    if (uploadRes.error && cleanFolder && String(uploadRes.error.statusCode || uploadRes.error.status || '') === '400') {
+    // Retry at bucket root without folder if subfolder path triggers 400 or 403
+    const firstStatus = uploadRes.error ? String(uploadRes.error.statusCode || uploadRes.error.status || '') : '';
+    if (uploadRes.error && cleanFolder && (firstStatus === '400' || firstStatus === '403')) {
       filePath = fileName;
       uploadRes = await supabaseClient.storage
         .from(bucketName)
@@ -2526,13 +2696,17 @@ function renderRestock(container) {
 window.submitRestock = async function(prodId) {
   const prod = state.products.find((p) => p.id === prodId);
   if (!prod) return;
-  const qty = parseFloat(document.getElementById(`restock-qty-${prodId}`)?.value) || 0;
-  const price = parseFloat(document.getElementById(`restock-price-${prodId}`)?.value) || prod.buy_price;
+  const qty = Math.max(0, toSafeNumber(document.getElementById(`restock-qty-${prodId}`)?.value, 0));
+  const price = Math.max(0, toSafeNumber(document.getElementById(`restock-price-${prodId}`)?.value, prod.buy_price));
   if (qty <= 0) return;
-  prod.stock += qty;
+  prod.stock = Math.max(0, toSafeNumber((prod.stock + qty).toFixed(2), prod.stock));
   if (price > 0) prod.buy_price = price;
-  await saveProductToDb(prod);
-  showToast(`${cleanProductTitle(prod.name)} +${qty} ${prod.unit} রিস্টক সম্পন্ন`, 'success');
+  const dbRes = await saveProductToDb(prod);
+  if (dbRes && !dbRes.ok) {
+    showToast(dbRes.error || 'Supabase products আপডেট ব্যর্থ হয়েছে!', 'error');
+  } else {
+    showToast(`${cleanProductTitle(prod.name)} +${qty} ${prod.unit} রিস্টক সম্পন্ন`, 'success');
+  }
   render();
 };
 
@@ -2814,19 +2988,20 @@ window.handleSaveProductModal = async function(e) {
   const payload = {
     name,
     category: document.getElementById('modal-prod-category').value,
-    buy_price: parseFloat(document.getElementById('modal-prod-buy').value) || 0,
-    sell_price: parseFloat(document.getElementById('modal-prod-sell').value) || 0,
+    buy_price: Math.max(0, toSafeNumber(document.getElementById('modal-prod-buy').value, 0)),
+    sell_price: Math.max(0, toSafeNumber(document.getElementById('modal-prod-sell').value, 0)),
     unit: document.getElementById('modal-prod-unit').value,
-    stock: parseFloat(document.getElementById('modal-prod-stock').value) || 0,
-    minStockAlert: parseFloat(document.getElementById('modal-prod-alert').value) || 20,
+    stock: Math.max(0, toSafeNumber(document.getElementById('modal-prod-stock').value, 0)),
+    minStockAlert: Math.max(1, toSafeIntId(document.getElementById('modal-prod-alert').value, 20)),
     Image: finalImg || '',
   };
   const existing = state.editingProductId
     ? state.products.find((p) => p.id === state.editingProductId)
     : null;
+  const existingIds = state.products.map((p) => toSafeIntId(p.id, 0)).filter((n) => n > 0);
   const nextId = existing
-    ? existing.id
-    : (state.products.length > 0 ? Math.max(...state.products.map((p) => p.id)) + 1 : 1);
+    ? toSafeIntId(existing.id, 1)
+    : (existingIds.length > 0 ? Math.max(...existingIds) + 1 : 1);
   const candidateProd = Object.assign({}, existing || {}, { id: nextId }, payload);
 
   const submitBtn = document.querySelector('#product-modal-overlay button[type="submit"]');
@@ -2838,10 +3013,11 @@ window.handleSaveProductModal = async function(e) {
       showToast(dbRes.error || 'Supabase products টেবিলে সেভ হয়নি!', 'error');
       return;
     }
+    const savedProd = dbRes.product || candidateProd;
     if (existing) {
-      Object.assign(existing, payload);
+      Object.assign(existing, savedProd);
     } else {
-      state.products.push(candidateProd);
+      state.products.push(savedProd);
     }
     saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
     closeProductModal();
@@ -3060,11 +3236,25 @@ window.renderFontSettingsModal = function() {
   </div>`;
 };
 
+function buildCleanProductUpsertList(items) {
+  return (items || []).map((p, idx) => ({
+    id: toSafeIntId(p.id, idx + 1),
+    name: String(p.name || ''),
+    category: String(p.category || 'অন্যান্য'),
+    buy_price: Math.max(0, toSafeNumber(p.buy_price, 0)),
+    sell_price: Math.max(0, toSafeNumber(p.sell_price, 0)),
+    unit: String(p.unit || 'পিস'),
+    stock: Math.max(0, toSafeNumber(p.stock, 0)),
+    minStockAlert: Math.max(1, toSafeIntId(p.minStockAlert, 15)),
+    Image: normalizeImageUrl(p.Image) || null,
+  }));
+}
+
 window.seedDefaultProductsToSupabase = async function() {
   state.products = JSON.parse(JSON.stringify(INITIAL_PRODUCTS));
   saveJsonStorage(STORAGE_KEYS.PRODUCTS, state.products);
   if (supabaseClient) {
-    try { await supabaseClient.from('products').upsert(state.products); } catch (e) {}
+    try { await supabaseClient.from('products').upsert(buildCleanProductUpsertList(state.products)); } catch (e) {}
   }
   showToast('প্রাথমিক ২৯টি পণ্য লোড হয়েছে!', 'success');
   render();
@@ -3078,7 +3268,7 @@ window.resetAllData = async function() {
   if (supabaseClient) {
     try {
       await supabaseClient.from('sales').delete().neq('id', '');
-      await supabaseClient.from('products').upsert(state.products);
+      await supabaseClient.from('products').upsert(buildCleanProductUpsertList(state.products));
     } catch (e) {}
   }
   showToast('প্রাথমিক ২৯টি পণ্যের ডেটা রিসেট হয়েছে', 'info');
