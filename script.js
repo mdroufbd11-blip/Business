@@ -1563,13 +1563,11 @@ async function insertSaleToDb(saleRecord) {
     note: saleRecord.note || '',
   };
 
-  const summaryCategory = Array.from(new Set((saleRecord.items || []).map((it) => it.category))).join(', ');
   const extendedPayload = Object.assign({}, corePayload, {
     phone: saleRecord.customerPhone || '',
     quantity: toSafeNumber(totalQty.toFixed(2), 0),
     productId: (saleRecord.items || []).length === 1 ? (toSafeIntId(saleRecord.items[0].productId, 0) || null) : null,
     productName: summaryNames,
-    category: summaryCategory,
     unit: (saleRecord.items || []).length === 1 ? saleRecord.items[0].unit : 'মিশ্র',
     buyPrice: (saleRecord.items || []).length === 1 ? toSafeNumber(saleRecord.items[0].buyPrice, 0) : null,
     sellPrice: (saleRecord.items || []).length === 1 ? toSafeNumber(saleRecord.items[0].sellPrice, 0) : null,
@@ -1580,14 +1578,30 @@ async function insertSaleToDb(saleRecord) {
     let res = await supabaseClient.from('sales').insert([activePayload]).select();
     if (res.error) {
       const msg = (res.error.message || '').toLowerCase();
-      if (res.error.code === 'PGRST204' || res.error.code === '42703' || msg.includes('column')) {
+      if (
+        res.error.code === 'PGRST204' ||
+        res.error.code === '42703' ||
+        res.error.code === '22P02' ||
+        msg.includes('column') ||
+        msg.includes('numeric')
+      ) {
         activePayload = corePayload;
         res = await supabaseClient.from('sales').insert([activePayload]).select();
-        if (res.error && (res.error.code === 'PGRST204' || res.error.code === '42703' || (res.error.message || '').toLowerCase().includes('image'))) {
-          const minimalPayload = Object.assign({}, corePayload);
-          delete minimalPayload.Image;
-          activePayload = minimalPayload;
-          res = await supabaseClient.from('sales').insert([activePayload]).select();
+        if (res.error) {
+          const coreErrMsg = (res.error.message || '').toLowerCase();
+          if (
+            res.error.code === 'PGRST204' ||
+            res.error.code === '42703' ||
+            res.error.code === '22P02' ||
+            coreErrMsg.includes('image') ||
+            coreErrMsg.includes('column') ||
+            coreErrMsg.includes('numeric')
+          ) {
+            const minimalPayload = Object.assign({}, corePayload);
+            delete minimalPayload.Image;
+            activePayload = minimalPayload;
+            res = await supabaseClient.from('sales').insert([activePayload]).select();
+          }
         }
       }
     }
