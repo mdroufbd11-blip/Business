@@ -572,6 +572,31 @@ function cleanProductTitle(name) {
 function formatTaka(num) {
   return '৳ ' + (Math.round((Number(num) || 0) * 100) / 100).toLocaleString('en-US');
 }
+function formatProfitValue(num) {
+  if (!state || !state.showProfit) return '৳ •••';
+  return formatTaka(num);
+}
+function formatProfitMargin(marginPct) {
+  if (!state || !state.showProfit) return '••%';
+  return `${marginPct}%`;
+}
+window.toggleProfitVisibility = function() {
+  state.showProfit = !state.showProfit;
+  render();
+};
+function renderProfitEyeBtn(size) {
+  const isVisible = Boolean(state && state.showProfit);
+  const isBn = !state || state.lang === 'bn';
+  const label = isVisible
+    ? (isBn ? 'লাভ লুকান' : 'Hide Profit')
+    : (isBn ? 'লাভ দেখান' : 'Show Profit');
+  const sizeCls = size === 'sm' ? ' sm' : '';
+  const iconW = size === 'sm' ? 13 : 15;
+  const eyeSvg = isVisible
+    ? `<svg width="${iconW}" height="${iconW}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`
+    : `<svg width="${iconW}" height="${iconW}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  return `<button type="button" class="profit-eye-btn${sizeCls}" onclick="event.stopPropagation(); toggleProfitVisibility();" title="${esc(label)}" aria-label="${esc(label)}" aria-pressed="${isVisible ? 'true' : 'false'}">${eyeSvg}</button>`;
+}
 function getCategoryCardClass(cat) {
   const map = {
     'ক্যারেট': 'cat-crate',
@@ -620,6 +645,7 @@ const state = {
   posCustomerPhone: '01711-223344',
   customerSearchTerm: '',
   showAddCustomerForm: false,
+  showProfit: false,
   posCategoryFilter: 'সব',
   posProductSearch: '',
   cart: [],
@@ -1153,7 +1179,7 @@ window.loadState = async function() {
 
   try {
     const [prodRes, salesRes, custRes] = await Promise.all([
-      supabaseClient.from('public\_products').select('*').order('id', { ascending: true }),
+      supabaseClient.from('products').select('*').order('id', { ascending: true }),
       supabaseClient.from('sales').select('*').order('date', { ascending: false }),
       supabaseClient.from('customers').select('*'),
     ]);
@@ -2165,7 +2191,7 @@ function renderDashboard(container) {
       <div class="kpi-card kpi-teal"><div class="kpi-header"><span>${isBn ? 'মোট স্টক মজুদ' : 'Total Stock'}</span><span>📊</span></div><div class="kpi-value tabular-nums">${totalStockUnits.toLocaleString()}</div><div class="kpi-subtext">${isBn ? 'সকল আইটেম মিলিয়ে' : 'All items'}</div></div>
       <div class="kpi-card kpi-violet"><div class="kpi-header"><span>${sessionDate === todayKey ? (isBn ? 'আজকের বিক্রি' : "Today's Sales") : (isBn ? 'সেশনের বিক্রি' : 'Session Sales')}</span><span>🧾</span></div><div class="kpi-value tabular-nums">${sessionSales.length} <small style="font-size:0.9rem">${isBn ? 'বার' : 'txns'}</small></div><div class="kpi-subtext">${sessionDate}</div></div>
       <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${sessionDate === todayKey ? (isBn ? 'আজকের বিক্রয়মূল্য' : "Today's Revenue") : (isBn ? 'সেশনের বিক্রয়মূল্য' : 'Session Revenue')}</span><span>📈</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(totalRevenue)}</div><div class="kpi-subtext">${isBn ? 'মোট ক্যাশ ও পাওনা' : 'Gross sales'}</div></div>
-      <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${sessionDate === todayKey ? (isBn ? 'আজকের নীট লাভ' : "Today's Profit") : (isBn ? 'সেশনের লাভ' : 'Session Profit')}</span><span>💰</span></div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatTaka(totalProfit)}</div><div class="kpi-subtext">${totalRevenue > 0 ? ((totalProfit / totalRevenue) * 100).toFixed(1) + '% ' + (isBn ? 'মার্জিন' : 'margin') : '0%'}</div></div>
+      <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${sessionDate === todayKey ? (isBn ? 'আজকের নীট লাভ' : "Today's Profit") : (isBn ? 'সেশনের লাভ' : 'Session Profit')}</span><span style="display:inline-flex; align-items:center; gap:6px;">${renderProfitEyeBtn()}<span>💰</span></span></div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(totalProfit)}</div><div class="kpi-subtext">${totalRevenue > 0 ? formatProfitMargin(((totalProfit / totalRevenue) * 100).toFixed(1)) + ' ' + (isBn ? 'মার্জিন' : 'margin') : (state.showProfit ? '0%' : '••%')}</div></div>
       <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'বাকি পাওনা টাকা' : 'Due Receivables'}</span><span>⚠️</span></div><div class="kpi-value tabular-nums" style="color:${totalDue > 0 ? 'var(--color-warning)' : 'inherit'}">${formatTaka(totalDue)}</div><div class="kpi-subtext">${lowStockCount > 0 ? lowStockCount + ' ' + (isBn ? 'আইটেমে কম স্টক' : 'low stock') : (isBn ? 'স্টক সন্তোষজনক' : 'Healthy')}</div></div>
     </div>
 
@@ -2298,14 +2324,14 @@ function renderDashboard(container) {
       </div>
       ${sessionSales.length === 0
         ? `<div style="padding:32px; text-align:center; color:var(--color-text-muted); font-weight:700;">${isBn ? `${sessionDate} তারিখে এখনো কোনো বিক্রি রেকর্ড হয়নি।` : `No sales recorded on ${sessionDate}.`}</div>`
-        : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'মেমো নং' : 'Memo'}</th><th>${isBn ? 'তারিখ ও সময়' : 'Date'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Total'}</th><th class="text-right">${isBn ? 'লাভ' : 'Profit'}</th><th class="text-center">${isBn ? 'পেমেন্ট' : 'Payment'}</th><th class="text-center">${isBn ? 'রসিদ' : 'Memo'}</th></tr></thead><tbody>
+        : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'মেমো নং' : 'Memo'}</th><th>${isBn ? 'তারিখ ও সময়' : 'Date'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Total'}</th><th class="text-right"><span style="display:inline-flex; align-items:center; justify-content:flex-end; gap:5px;">${isBn ? 'লাভ' : 'Profit'} ${renderProfitEyeBtn('sm')}</span></th><th class="text-center">${isBn ? 'পেমেন্ট' : 'Payment'}</th><th class="text-center">${isBn ? 'রসিদ' : 'Memo'}</th></tr></thead><tbody>
           ${sessionSales.slice(0, 12).map((sale) => `<tr>
             <td class="font-mono" style="font-weight:800">${esc(sale.memoNo)}</td>
             <td style="color:var(--color-text-subtle)">${esc(sale.date)}</td>
             <td><div style="display:flex; align-items:center; gap:9px;">${renderAvatarSvg(null, 32, sale.customerName, sale.Image)}<span style="font-weight:700">${esc(sale.customerName)}</span></div></td>
             <td>${esc((sale.items || []).map((it) => `${cleanProductTitle(it.productName)} (${it.quantity} ${it.unit})`).join(', ') || '-')}</td>
             <td class="text-right font-mono" style="font-weight:800">${formatTaka(sale.netPayable)}</td>
-            <td class="text-right font-mono" style="font-weight:800; color:var(--color-primary)">${formatTaka(sale.profit)}</td>
+            <td class="text-right font-mono" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(sale.profit)}</td>
             <td class="text-center"><div>${esc(sale.paymentMethod)}</div>${sale.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.85rem; font-weight:700">বাকি: ৳${sale.dueAmount}</div>` : ''}</td>
             <td class="text-center"><button type="button" class="btn btn-outline btn-sm" onclick="showInvoiceModal('${esc(sale.id)}')">👁️ ${isBn ? 'মেমো' : 'Memo'}</button></td>
           </tr>`).join('')}
@@ -2591,7 +2617,7 @@ window.renderCartSection = function() {
         <div style="display:flex; align-items:center; gap:10px;">
           <div class="text-right">
             <div class="font-mono" id="cart-line-total-${prod.id}" style="font-size:1.1rem; font-weight:800;">${formatTaka(lineTotal)}</div>
-            <div class="font-mono" id="cart-line-profit-${prod.id}" style="font-size:0.85rem; font-weight:700; color:var(--color-primary);">${isBn ? 'লাভ:' : 'Profit:'} ${formatTaka(lineProfit)}</div>
+            <div class="font-mono" id="cart-line-profit-${prod.id}" style="font-size:0.85rem; font-weight:700; color:var(--color-primary);">${isBn ? 'লাভ:' : 'Profit:'} ${formatProfitValue(lineProfit)}</div>
           </div>
           <button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger)" onclick="removeFromCart(${prod.id})">✕</button>
         </div>
@@ -2648,7 +2674,7 @@ window.updatePosCalculations = function() {
     const lineTotalEl = document.getElementById(`cart-line-total-${prod.id}`);
     const lineProfitEl = document.getElementById(`cart-line-profit-${prod.id}`);
     if (lineTotalEl) lineTotalEl.textContent = formatTaka(lineTotal);
-    if (lineProfitEl) lineProfitEl.textContent = `${isBn ? 'লাভ: ' : 'Profit: '}${formatTaka(lineTotal - lineCost)}`;
+    if (lineProfitEl) lineProfitEl.textContent = `${isBn ? 'লাভ: ' : 'Profit: '}${formatProfitValue(lineTotal - lineCost)}`;
 
     summaryRowsHtml += `<div class="summary-cart-row"><div style="display:flex; align-items:center; gap:8px; min-width:0">${renderProductThumbHtml(prod, 'thumb-xs')}<div style="min-width:0"><div style="font-weight:700">${esc(cleanProductTitle(prod.name))}</div><div class="font-mono" style="font-size:0.82rem; color:var(--color-text-subtle)">${qty} ${esc(prod.unit)} × ৳${rate}</div></div></div><div class="font-mono" style="font-weight:800">${formatTaka(lineTotal)}</div></div>`;
   });
@@ -2676,8 +2702,8 @@ window.updatePosCalculations = function() {
     <div class="calc-row total"><span>${isBn ? 'সর্বমোট প্রদেয় টাকা:' : 'Net Payable:'}</span><span class="font-mono" style="color:var(--color-primary)">${formatTaka(netPayable)}</span></div>
     <div class="calc-row"><span>${isBn ? 'আসল ক্রয় খরচ:' : 'Total Cost:'}</span><span class="font-mono">${formatTaka(totalCost)}</span></div>
     <div class="profit-badge-box">
-      <div><div style="font-weight:800;">${isBn ? 'সম্ভাব্য নীট লাভ:' : 'Net Profit:'}</div><div style="font-size:0.85rem; font-weight:700; color:var(--color-primary)">${marginPct}% ${isBn ? 'মার্জিন' : 'margin'}</div></div>
-      <div class="font-mono" style="font-size:1.35rem; font-weight:800; color:var(--color-primary)">${formatTaka(profit)}</div>
+      <div><div style="display:flex; align-items:center; gap:6px; font-weight:800;"><span>${isBn ? 'সম্ভাব্য নীট লাভ:' : 'Net Profit:'}</span>${renderProfitEyeBtn('sm')}</div><div style="font-size:0.85rem; font-weight:700; color:var(--color-primary)">${formatProfitMargin(marginPct)} ${isBn ? 'মার্জিন' : 'margin'}</div></div>
+      <div class="font-mono" style="font-size:1.35rem; font-weight:800; color:var(--color-primary)">${formatProfitValue(profit)}</div>
     </div>
     ${due > 0 ? `<div class="due-warning-box"><span style="font-weight:800;">${isBn ? 'বাকি থাকবে (Due):' : 'Due:'}</span><span class="font-mono" style="font-weight:800; color:var(--color-warning)">${formatTaka(due)}</span></div>` : ''}
     ${isSupervisorUser() ? `
@@ -2825,7 +2851,7 @@ function renderProducts(container) {
     <div class="kpi-grid">
       <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'মোট ক্রয়মূল্য' : 'Stock Cost'}</span></div><div class="kpi-value tabular-nums">${formatTaka(totalCostVal)}</div></div>
       <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'মোট বিক্রয়মূল্য' : 'Retail Value'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(totalRetailVal)}</div></div>
-      <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'সম্ভাব্য লাভ' : 'Potential Profit'}</span></div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatTaka(totalRetailVal - totalCostVal)}</div></div>
+      <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'সম্ভাব্য লাভ' : 'Potential Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(totalRetailVal - totalCostVal)}</div></div>
       <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'মজুদ অবস্থা' : 'Stock Health'}</span></div><div class="kpi-value tabular-nums">${inStockCount} / <span style="color:var(--color-danger)">${outOfStockCount}</span></div></div>
     </div>
     <div class="panel">
@@ -2982,7 +3008,7 @@ function renderHistory(container) {
     ${renderSyncNoticeBanner()}
     <div class="kpi-grid">
       <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'মোট বিক্রি' : 'Revenue'}</span></div><div class="kpi-value tabular-nums">${formatTaka(totalRev)}</div></div>
-      <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'নীট লাভ' : 'Profit'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(totalProf)}</div></div>
+      <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'নীট লাভ' : 'Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatProfitValue(totalProf)}</div></div>
       <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'বাকি পাওনা' : 'Due'}</span></div><div class="kpi-value tabular-nums">${formatTaka(totalDue)}</div></div>
     </div>
     <div class="panel">
@@ -3006,14 +3032,14 @@ function renderHistory(container) {
 
 function buildHistoryTableHtml(filtered) {
   const isBn = state.lang === 'bn';
-  return `<table class="data-table"><thead><tr><th>${isBn ? 'মেমো' : 'Memo'}</th><th>${isBn ? 'তারিখ' : 'Date'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'পণ্য' : 'Items'}</th><th class="text-right">${isBn ? 'টাকা' : 'Amount'}</th><th class="text-right">${isBn ? 'লাভ' : 'Profit'}</th><th class="text-right">${isBn ? 'অ্যাকশন' : 'Actions'}</th></tr></thead><tbody>
+  return `<table class="data-table"><thead><tr><th>${isBn ? 'মেমো' : 'Memo'}</th><th>${isBn ? 'তারিখ' : 'Date'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'পণ্য' : 'Items'}</th><th class="text-right">${isBn ? 'টাকা' : 'Amount'}</th><th class="text-right"><span style="display:inline-flex; align-items:center; justify-content:flex-end; gap:5px;">${isBn ? 'লাভ' : 'Profit'} ${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'অ্যাকশন' : 'Actions'}</th></tr></thead><tbody>
     ${filtered.length === 0 ? `<tr><td colspan="7" style="text-align:center; padding:32px; color:var(--color-text-muted)">${isBn ? 'নির্বাচিত ফিল্টারে কোনো বিক্রি পাওয়া যায়নি' : 'No matching sales'}</td></tr>` : filtered.map((sale) => `<tr>
       <td class="font-mono" style="font-weight:700">${esc(sale.memoNo)}</td>
       <td>${esc(sale.date)}</td>
       <td><div style="display:flex; align-items:center; gap:9px;">${renderAvatarSvg(null, 32, sale.customerName, sale.Image)}<span style="font-weight:700">${esc(sale.customerName)}</span></div></td>
       <td>${esc((sale.items || []).map((it) => `${cleanProductTitle(it.productName)} × ${it.quantity} ${it.unit}`).join(', '))}</td>
       <td class="text-right font-mono" style="font-weight:700">${formatTaka(sale.netPayable)}</td>
-      <td class="text-right font-mono" style="font-weight:700; color:var(--color-primary)">${formatTaka(sale.profit)}</td>
+      <td class="text-right font-mono" style="font-weight:700; color:var(--color-primary)">${formatProfitValue(sale.profit)}</td>
       <td class="text-right">
         <button type="button" class="btn btn-outline btn-sm" onclick="showInvoiceModal('${esc(sale.id)}')">👁️ ${isBn ? 'মেমো' : 'Memo'}</button>
         ${isSupervisorUser() ? `<button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger)" onclick="revertSaleRecord('${esc(sale.id)}')">🗑️</button>` : ''}
@@ -3157,7 +3183,7 @@ function renderAnalytics(container) {
           <div class="kpi-grid" style="margin-bottom:18px;">
             <div class="kpi-card kpi-violet"><div class="kpi-header"><span>${isBn ? 'মোট লেনদেন' : 'Transactions'}</span></div><div class="kpi-value tabular-nums">${ds.count}</div></div>
             <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'মোট বিক্রি' : 'Revenue'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(ds.totalRevenue)}</div></div>
-            <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'নীট লাভ' : 'Profit'}</span></div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatTaka(ds.totalProfit)}</div><div class="kpi-subtext">${ds.profitMargin}% ${isBn ? 'মার্জিন' : 'margin'}</div></div>
+            <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'নীট লাভ' : 'Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(ds.totalProfit)}</div><div class="kpi-subtext">${formatProfitMargin(ds.profitMargin)} ${isBn ? 'মার্জিন' : 'margin'}</div></div>
             <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'বাকি পাওনা' : 'Due'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ds.totalDue)}</div></div>
           </div>
           <div class="grid-2">
@@ -3187,7 +3213,7 @@ function renderAnalytics(container) {
         <div class="panel-body"><div class="kpi-grid" style="margin-bottom:0;">
           <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? '৭ দিনের বিক্রি' : '7-Day Sales'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(ws.totalRevenue)}</div></div>
           <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'ক্রয় খরচ' : 'Cost'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ws.totalCost)}</div></div>
-          <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'সাপ্তাহিক লাভ' : 'Weekly Profit'}</span></div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatTaka(ws.totalProfit)}</div></div>
+          <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'সাপ্তাহিক লাভ' : 'Weekly Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(ws.totalProfit)}</div></div>
           <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? '৭ দিনের বাকি' : 'Due'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ws.totalDue)}</div></div>
         </div></div>
       </div>
@@ -3196,10 +3222,10 @@ function renderAnalytics(container) {
         <div class="panel-body">
           <div class="kpi-grid">
             <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'মাসিক বিক্রি' : 'Monthly Revenue'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(ms.totalRevenue)}</div></div>
-            <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'মাসিক লাভ' : 'Monthly Profit'}</span></div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatTaka(ms.totalProfit)}</div></div>
+            <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'মাসিক লাভ' : 'Monthly Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(ms.totalProfit)}</div></div>
             <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'মাসিক বাকি' : 'Monthly Due'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ms.totalDue)}</div></div>
           </div>
-          ${monthDays.length === 0 ? `<p style="color:var(--color-text-muted)">${isBn ? 'এই মাসে কোনো বিক্রয়ের তথ্য নেই' : 'No sales this month'}</p>` : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'তারিখ' : 'Date'}</th><th class="text-center">${isBn ? 'মেমো' : 'Memos'}</th><th class="text-right">${isBn ? 'বিক্রি' : 'Revenue'}</th><th class="text-right">${isBn ? 'লাভ' : 'Profit'}</th><th class="text-right">${isBn ? 'বাকি' : 'Due'}</th></tr></thead><tbody>${monthDays.map((r) => `<tr><td class="font-mono" style="font-weight:800">${r.dateKey}</td><td class="text-center font-mono">${r.summary.count}</td><td class="text-right font-mono" style="font-weight:800">${formatTaka(r.summary.totalRevenue)}</td><td class="text-right font-mono" style="font-weight:800; color:var(--color-primary)">${formatTaka(r.summary.totalProfit)}</td><td class="text-right font-mono">${formatTaka(r.summary.totalDue)}</td></tr>`).join('')}</tbody></table></div>`}
+          ${monthDays.length === 0 ? `<p style="color:var(--color-text-muted)">${isBn ? 'এই মাসে কোনো বিক্রয়ের তথ্য নেই' : 'No sales this month'}</p>` : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'তারিখ' : 'Date'}</th><th class="text-center">${isBn ? 'মেমো' : 'Memos'}</th><th class="text-right">${isBn ? 'বিক্রি' : 'Revenue'}</th><th class="text-right"><span style="display:inline-flex; align-items:center; justify-content:flex-end; gap:5px;">${isBn ? 'লাভ' : 'Profit'} ${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'বাকি' : 'Due'}</th></tr></thead><tbody>${monthDays.map((r) => `<tr><td class="font-mono" style="font-weight:800">${r.dateKey}</td><td class="text-center font-mono">${r.summary.count}</td><td class="text-right font-mono" style="font-weight:800">${formatTaka(r.summary.totalRevenue)}</td><td class="text-right font-mono" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(r.summary.totalProfit)}</td><td class="text-right font-mono">${formatTaka(r.summary.totalDue)}</td></tr>`).join('')}</tbody></table></div>`}
         </div>
       </div>
     `;
@@ -3746,6 +3772,9 @@ function ensureStandaloneEnhancements() {
       .prod-photo-wrap { position: relative; display: inline-flex; flex-shrink: 0; }
       .prod-row-upload-btn { position: absolute; bottom: -4px; right: -4px; width: 21px; height: 21px; border-radius: 9999px; background: var(--color-surface, #fff); border: 1px solid var(--color-border, #e2e8f0); display: flex; align-items: center; justify-content: center; font-size: 0.65rem; cursor: pointer; }
       .modal-image-box { background-color: var(--color-surface-muted, #f8fafc); border: 1px solid var(--color-border, #e2e8f0); border-radius: 12px; padding: 12px 14px; margin-bottom: 14px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+      .profit-eye-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border-radius: 7px; border: 1px solid var(--color-border, #e2e8f0); background-color: var(--color-surface-muted, #f8fafc); color: var(--color-text-muted, #475569); cursor: pointer; transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease; flex-shrink: 0; vertical-align: middle; }
+      .profit-eye-btn.sm { width: 22px; height: 22px; border-radius: 6px; }
+      .profit-eye-btn:hover, .profit-eye-btn[aria-pressed="true"] { background-color: var(--color-primary-light, #ecfdf5); color: var(--color-primary, #059669); border-color: var(--color-primary-border, #a7f3d0); }
       @media (max-width: 600px) {
         .customer-grid { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; gap: 12px 6px !important; }
         .customer-avatar-ring { width: 58px; height: 58px; }
