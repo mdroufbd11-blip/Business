@@ -580,6 +580,169 @@ function formatProfitMargin(marginPct) {
   if (!state || !state.showProfit) return '••%';
   return `${marginPct}%`;
 }
+function normalizeCustomerPhoneKey(phone) {
+  return String(phone || '').replace(/[\s\-+()]/g, '').trim();
+}
+function buildCombinedInvoiceItems(salesList) {
+  const map = new Map();
+  for (const sale of salesList) {
+    for (const it of (sale.items || [])) {
+      const title = cleanProductTitle(it.productName) || String(it.productName || '').trim() || 'পণ্য';
+      const unit = String(it.unit || 'পিস').trim();
+      const sellPrice = Number(it.sellPrice || 0);
+      const qty = Number(it.quantity || 0);
+      const amount = Number(it.totalAmount ?? qty * sellPrice);
+      const cost = Number(it.totalCost ?? qty * Number(it.buyPrice || 0));
+      const profit = Number(it.profit ?? (amount - cost));
+      const key = `${title.toLowerCase()}__${unit.toLowerCase()}__${sellPrice}`;
+      if (map.has(key)) {
+        const ex = map.get(key);
+        ex.quantity = Number((ex.quantity + qty).toFixed(2));
+        ex.totalAmount = Number((ex.totalAmount + amount).toFixed(2));
+        ex.totalCost = Number((ex.totalCost + cost).toFixed(2));
+        ex.profit = Number((ex.profit + profit).toFixed(2));
+      } else {
+        map.set(key, {
+          productId: it.productId,
+          productName: title,
+          category: it.category || '',
+          quantity: Number(qty.toFixed(2)),
+          unit,
+          buyPrice: Number(it.buyPrice || 0),
+          sellPrice,
+          totalAmount: Number(amount.toFixed(2)),
+          totalCost: Number(cost.toFixed(2)),
+          profit: Number(profit.toFixed(2)),
+        });
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+function groupSalesByCustomer(salesList) {
+  const groups = [];
+  const indexed = (salesList || []).map((sale, idx) => ({ sale, idx }));
+
+  for (const entry of indexed) {
+    const { sale } = entry;
+    const rawName = String(sale.customerName || '').trim() || 'সাধারণ কাস্টমার';
+    const nameKey = rawName.toLowerCase().replace(/\s+/g, ' ');
+    const rawPhone = String(sale.customerPhone || '').trim();
+    const phoneKey = normalizeCustomerPhoneKey(rawPhone);
+
+    let target = groups.find(
+      (g) =>
+        g.nameKey === nameKey &&
+        (!phoneKey || !g.phoneKey || g.phoneKey === phoneKey)
+    );
+
+    if (!target) {
+      const baseKey = phoneKey ? `${nameKey}::${phoneKey}` : nameKey;
+      const groupKey = groups.some((g) => g.groupKey === baseKey)
+        ? `${baseKey}__${groups.length}`
+        : baseKey;
+      target = {
+        groupKey,
+        nameKey,
+        phoneKey,
+        customerName: rawName,
+        customerPhone: rawPhone,
+        Image: sale.Image || null,
+        entries: [],
+      };
+      groups.push(target);
+    } else {
+      if (!target.phoneKey && phoneKey) {
+        target.phoneKey = phoneKey;
+        target.customerPhone = rawPhone;
+      }
+      if (!target.Image && sale.Image) {
+        target.Image = sale.Image;
+      }
+    }
+
+    target.entries.push(entry);
+  }
+
+  return groups.map((g) => {
+    const newestEntry = g.entries[0];
+    const chronological = [...g.entries]
+      .sort((a, b) => {
+        const cmp = String(a.sale.date || '').localeCompare(String(b.sale.date || ''));
+        if (cmp !== 0) return cmp;
+        return b.idx - a.idx;
+      })
+      .map((e) => e.sale);
+
+    const itemMap = new Map();
+    let totalAmount = 0;
+    let totalCost = 0;
+    let profit = 0;
+    let discount = 0;
+    let netPayable = 0;
+    let paidAmount = 0;
+    let dueAmount = 0;
+    const paymentSet = new Set();
+
+    for (const s of chronological) {
+      totalAmount += Number(s.totalAmount || 0);
+      totalCost += Number(s.totalCost || 0);
+      profit += Number(s.profit || 0);
+      discount += Number(s.discount || 0);
+      netPayable += Number(s.netPayable || 0);
+      paidAmount += Number(s.paidAmount || 0);
+      dueAmount += Number(s.dueAmount || 0);
+      if (s.paymentMethod) paymentSet.add(s.paymentMethod);
+
+      for (const it of (s.items || [])) {
+        const title = cleanProductTitle(it.productName) || String(it.productName || '').trim() || 'পণ্য';
+        const unit = String(it.unit || 'পিস').trim();
+        const qty = Number(it.quantity || 0);
+        const key = `${title.toLowerCase()}__${unit.toLowerCase()}`;
+        if (itemMap.has(key)) {
+          const ex = itemMap.get(key);
+          ex.quantity = Number((ex.quantity + qty).toFixed(2));
+          ex.totalAmount = Number((ex.totalAmount + Number(it.totalAmount || 0)).toFixed(2));
+          ex.profit = Number((ex.profit + Number(it.profit || 0)).toFixed(2));
+        } else {
+          itemMap.set(key, {
+            productName: title,
+            unit,
+            quantity: Number(qty.toFixed(2)),
+            totalAmount: Number(it.totalAmount || 0),
+            profit: Number(it.profit || 0),
+          });
+        }
+      }
+    }
+
+    const newestSale = newestEntry.sale;
+    const saleIds = g.entries.map((e) => String(e.sale.id));
+    const memoNos = chronological.map((s) => s.memoNo).filter(Boolean);
+
+    return {
+      groupKey: g.groupKey,
+      customerName: g.customerName,
+      customerPhone: g.customerPhone,
+      Image: g.Image,
+      latestDate: newestSale.date || '',
+      latestMemoNo: newestSale.memoNo || memoNos[memoNos.length - 1] || '',
+      memoNos,
+      saleIds,
+      salesCount: chronological.length,
+      mergedItems: Array.from(itemMap.values()),
+      invoiceItems: buildCombinedInvoiceItems(chronological),
+      totalAmount: Number(totalAmount.toFixed(2)),
+      totalCost: Number(totalCost.toFixed(2)),
+      profit: Number(profit.toFixed(2)),
+      discount: Number(discount.toFixed(2)),
+      netPayable: Number(netPayable.toFixed(2)),
+      paidAmount: Number(paidAmount.toFixed(2)),
+      dueAmount: Number(dueAmount.toFixed(2)),
+      paymentMethodLabel: Array.from(paymentSet).join(', ') || newestSale.paymentMethod || 'ক্যাশ (Cash)',
+    };
+  });
+}
 window.toggleProfitVisibility = function() {
   state.showProfit = !state.showProfit;
   render();
@@ -2173,6 +2336,7 @@ function renderDashboard(container) {
   const bnDateInfo = getBengaliDateInfo(sessionDate);
   const availableProducts = state.products.filter((p) => p.stock > 0 && p.sell_price > 0);
   const sessionSales = state.sales.filter((s) => extractSaleDateKey(s.date) === sessionDate);
+  const groupedSessionSales = groupSalesByCustomer(sessionSales);
 
   // Sync cart items with current stock
   state.cart = state.cart.filter((item) => {
@@ -2340,23 +2504,32 @@ function renderDashboard(container) {
       <div class="panel-header" style="flex-wrap:wrap; gap:8px;">
         <div>
           <span class="panel-title">${sessionDate === todayKey ? (isBn ? 'আজকের বিক্রয়সমূহ (পৃথক সেশন)' : "Today's Sales") : `${sessionDate} ${isBn ? 'তারিখের বিক্রয়সমূহ' : 'Sales'}`}</span>
-          <div style="font-size:0.85rem; color:var(--color-text-subtle); font-weight:600;">${isBn ? 'পূর্বের বা অন্য দিনের হিসাব এখানে মিশবে না' : 'Isolated by date'}</div>
+          <div style="font-size:0.85rem; color:var(--color-text-subtle); font-weight:600;">${isBn ? 'পূর্বের বা অন্য দিনের হিসাব এখানে মিশবে না · প্রতি কাস্টমারের সব পণ্য ১ সারিতে' : 'Isolated by date · Merged per customer'}</div>
         </div>
-        <span style="font-size:0.9rem; font-weight:700; color:var(--color-text-subtle)">${sessionSales.length} ${isBn ? 'টি বিক্রি' : 'sales'}</span>
+        <span style="font-size:0.9rem; font-weight:700; color:var(--color-text-subtle)">${groupedSessionSales.length} ${isBn ? 'জন কাস্টমার' : 'customers'} · ${sessionSales.length} ${isBn ? 'টি বিক্রি' : 'sales'}</span>
       </div>
-      ${sessionSales.length === 0
+      ${groupedSessionSales.length === 0
         ? `<div style="padding:32px; text-align:center; color:var(--color-text-muted); font-weight:700;">${isBn ? `${sessionDate} তারিখে এখনো কোনো বিক্রি রেকর্ড হয়নি।` : `No sales recorded on ${sessionDate}.`}</div>`
         : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'মেমো নং' : 'Memo'}</th><th>${isBn ? 'তারিখ ও সময়' : 'Date'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Total'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-center">${isBn ? 'পেমেন্ট' : 'Payment'}</th><th class="text-center">${isBn ? 'রসিদ' : 'Memo'}</th></tr></thead><tbody>
-          ${sessionSales.slice(0, 12).map((sale) => `<tr>
-            <td class="font-mono nowrap-cell" style="font-weight:800">${esc(sale.memoNo)}</td>
-            <td class="nowrap-cell" style="color:var(--color-text-subtle)">${esc(sale.date)}</td>
-            <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, sale.customerName, sale.Image)}<span style="font-weight:700">${esc(sale.customerName)}</span></div></td>
-            <td>${esc((sale.items || []).map((it) => `${cleanProductTitle(it.productName)} (${it.quantity} ${it.unit})`).join(', ') || '-')}</td>
-            <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800">${formatTaka(sale.netPayable)}</td>
-            <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(sale.profit)}</td>
-            <td class="text-center nowrap-cell"><div>${esc(sale.paymentMethod)}</div>${sale.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.85rem; font-weight:700">${isBn ? 'বাকি:' : 'Due:'} ৳${sale.dueAmount}</div>` : ''}</td>
-            <td class="text-center nowrap-cell"><button type="button" class="btn btn-outline btn-sm" onclick="showInvoiceModal('${esc(sale.id)}')">👁️ ${isBn ? 'মেমো' : 'Memo'}</button></td>
-          </tr>`).join('')}
+          ${groupedSessionSales.slice(0, 25).map((group) => {
+            const memoClick = group.saleIds.length > 1
+              ? `showCombinedInvoiceModal('${esc(group.saleIds.join(','))}')`
+              : `showInvoiceModal('${esc(group.saleIds[0])}')`;
+            const itemsSummary = group.mergedItems.map((it) => `${it.productName} (${it.quantity} ${it.unit})`).join(', ') || '-';
+            return `<tr>
+            <td class="font-mono nowrap-cell" style="font-weight:800">
+              <div>${esc(group.latestMemoNo)}</div>
+              ${group.salesCount > 1 ? `<div style="font-size:0.78rem; font-weight:700; color:var(--color-text-subtle)">${group.salesCount} ${isBn ? 'টি মেমো' : 'memos'}</div>` : ''}
+            </td>
+            <td class="nowrap-cell" style="color:var(--color-text-subtle)">${esc(group.latestDate)}</td>
+            <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div><div style="font-weight:700">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
+            <td>${esc(itemsSummary)}</td>
+            <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800">${formatTaka(group.netPayable)}</td>
+            <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(group.profit)}</td>
+            <td class="text-center nowrap-cell"><div>${esc(group.paymentMethodLabel)}</div>${group.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.85rem; font-weight:700">${isBn ? 'বাকি:' : 'Due:'} ৳${group.dueAmount}</div>` : ''}</td>
+            <td class="text-center nowrap-cell"><button type="button" class="btn btn-outline btn-sm" onclick="${memoClick}">👁️ ${isBn ? 'মেমো' : 'Memo'}</button></td>
+          </tr>`;
+          }).join('')}
         </tbody></table></div>`}
     </div>
   `;
@@ -3014,7 +3187,7 @@ function renderHistory(container) {
   const todayKey = getLocalDateKey();
   const getFilteredSales = () => state.sales.filter((s) => {
     const q = state.salesSearchTerm.toLowerCase();
-    const mSearch = !q || s.customerName.toLowerCase().includes(q) || s.memoNo.toLowerCase().includes(q);
+    const mSearch = !q || s.customerName.toLowerCase().includes(q) || s.memoNo.toLowerCase().includes(q) || (s.customerPhone && s.customerPhone.includes(q));
     const mDue = state.salesDueFilter === 'all' ? true : state.salesDueFilter === 'due_only' ? s.dueAmount > 0 : s.dueAmount === 0;
     const sDate = extractSaleDateKey(s.date);
     const mDate = state.salesDateMode === 'all' ? true : state.salesDateMode === 'today' ? sDate === todayKey : sDate === state.salesFilterDate;
@@ -3022,6 +3195,7 @@ function renderHistory(container) {
   });
 
   const filtered = getFilteredSales();
+  const grouped = groupSalesByCustomer(filtered);
   const totalRev = filtered.reduce((acc, s) => acc + s.netPayable, 0);
   const totalProf = filtered.reduce((acc, s) => acc + s.profit, 0);
   const totalDue = filtered.reduce((acc, s) => acc + s.dueAmount, 0);
@@ -3031,7 +3205,7 @@ function renderHistory(container) {
   container.innerHTML = `
     ${renderSyncNoticeBanner()}
     <div class="kpi-grid">
-      <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'মোট বিক্রি' : 'Revenue'}</span></div><div class="kpi-value tabular-nums">${formatTaka(totalRev)}</div><div class="kpi-subtext">${filtered.length} ${isBn ? 'টি বিক্রয় মেমো' : 'sales memos'}</div></div>
+      <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'মোট বিক্রি' : 'Revenue'}</span></div><div class="kpi-value tabular-nums">${formatTaka(totalRev)}</div><div class="kpi-subtext">${grouped.length} ${isBn ? 'জন কাস্টমার' : 'customers'} · ${filtered.length} ${isBn ? 'টি মেমো' : 'memos'}</div></div>
       <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'নীট লাভ' : 'Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatProfitValue(totalProf)}</div><div class="kpi-subtext">${formatProfitMargin(marginPct)} ${isBn ? 'মার্জিন' : 'margin'}</div></div>
       <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'বাকি পাওনা' : 'Due'}</span></div><div class="kpi-value tabular-nums" style="color:${totalDue > 0 ? 'var(--color-warning)' : 'inherit'}">${formatTaka(totalDue)}</div><div class="kpi-subtext">${isBn ? 'ফিল্টারকৃত বকেয়া' : 'Filtered due'}</div></div>
     </div>
@@ -3056,21 +3230,37 @@ function renderHistory(container) {
 
 function buildHistoryTableHtml(filtered) {
   const isBn = state.lang === 'bn';
-  return `<table class="data-table"><thead><tr><th>${isBn ? 'মেমো' : 'Memo'}</th><th>${isBn ? 'তারিখ' : 'Date'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'পণ্য' : 'Items'}</th><th class="text-right">${isBn ? 'টাকা' : 'Amount'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'অ্যাকশন' : 'Actions'}</th></tr></thead><tbody>
-    ${filtered.length === 0 ? `<tr><td colspan="7" style="text-align:center; padding:32px; color:var(--color-text-muted)">${isBn ? 'নির্বাচিত ফিল্টারে কোনো বিক্রি পাওয়া যায়নি' : 'No matching sales'}</td></tr>` : filtered.map((sale) => `<tr>
-      <td class="font-mono nowrap-cell" style="font-weight:700">${esc(sale.memoNo)}</td>
-      <td class="nowrap-cell" style="color:var(--color-text-subtle)">${esc(sale.date)}</td>
-      <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, sale.customerName, sale.Image)}<span style="font-weight:700">${esc(sale.customerName)}</span></div></td>
-      <td>${esc((sale.items || []).map((it) => `${cleanProductTitle(it.productName)} × ${it.quantity} ${it.unit}`).join(', '))}</td>
-      <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:700">${formatTaka(sale.netPayable)}</td>
-      <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:700; color:var(--color-primary)">${formatProfitValue(sale.profit)}</td>
+  const grouped = groupSalesByCustomer(filtered);
+  return `<table class="data-table"><thead><tr><th>${isBn ? 'মেমো' : 'Memo'}</th><th>${isBn ? 'তারিখ' : 'Date'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Amount'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'অ্যাকশন' : 'Actions'}</th></tr></thead><tbody>
+    ${grouped.length === 0 ? `<tr><td colspan="7" style="text-align:center; padding:32px; color:var(--color-text-muted)">${isBn ? 'নির্বাচিত ফিল্টারে কোনো বিক্রি পাওয়া যায়নি' : 'No matching sales'}</td></tr>` : grouped.map((group) => {
+      const memoClick = group.saleIds.length > 1
+        ? `showCombinedInvoiceModal('${esc(group.saleIds.join(','))}')`
+        : `showInvoiceModal('${esc(group.saleIds[0])}')`;
+      const deleteClick = group.saleIds.length > 1
+        ? `revertSalesGroup('${esc(group.saleIds.join(','))}')`
+        : `revertSaleRecord('${esc(group.saleIds[0])}')`;
+      const itemsSummary = group.mergedItems.map((it) => `${it.productName} (${it.quantity} ${it.unit})`).join(', ') || '-';
+      return `<tr>
+      <td class="font-mono nowrap-cell" style="font-weight:700">
+        <div>${esc(group.latestMemoNo)}</div>
+        ${group.salesCount > 1 ? `<div style="font-size:0.78rem; font-weight:700; color:var(--color-text-subtle)">${group.salesCount} ${isBn ? 'টি মেমো' : 'memos'}</div>` : ''}
+      </td>
+      <td class="nowrap-cell" style="color:var(--color-text-subtle)">${esc(group.latestDate)}</td>
+      <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div><div style="font-weight:700">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
+      <td>${esc(itemsSummary)}</td>
+      <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:700">
+        <div>${formatTaka(group.netPayable)}</div>
+        ${group.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.78rem; font-weight:700">${isBn ? 'বাকি:' : 'Due:'} ৳${group.dueAmount}</div>` : ''}
+      </td>
+      <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:700; color:var(--color-primary)">${formatProfitValue(group.profit)}</td>
       <td class="text-right nowrap-cell">
         <div style="display:inline-flex; align-items:center; justify-content:flex-end; gap:6px;">
-          <button type="button" class="btn btn-outline btn-sm" onclick="showInvoiceModal('${esc(sale.id)}')">👁️ ${isBn ? 'মেমো' : 'Memo'}</button>
-          ${isSupervisorUser() ? `<button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger)" onclick="revertSaleRecord('${esc(sale.id)}')">🗑️</button>` : ''}
+          <button type="button" class="btn btn-outline btn-sm" onclick="${memoClick}">👁️ ${isBn ? 'মেমো' : 'Memo'}</button>
+          ${isSupervisorUser() ? `<button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger)" onclick="${deleteClick}">🗑️</button>` : ''}
         </div>
       </td>
-    </tr>`).join('')}
+    </tr>`;
+    }).join('')}
   </tbody></table>`;
 }
 
@@ -3079,7 +3269,7 @@ window.renderHistoryTableOnly = function() {
   if (!wrap) return;
   const todayKey = getLocalDateKey();
   const q = state.salesSearchTerm.toLowerCase();
-  const filtered = state.sales.filter((s) => (!q || s.customerName.toLowerCase().includes(q) || s.memoNo.toLowerCase().includes(q)) && (state.salesDueFilter === 'all' ? true : state.salesDueFilter === 'due_only' ? s.dueAmount > 0 : s.dueAmount === 0) && (state.salesDateMode === 'all' ? true : state.salesDateMode === 'today' ? extractSaleDateKey(s.date) === todayKey : extractSaleDateKey(s.date) === state.salesFilterDate));
+  const filtered = state.sales.filter((s) => (!q || s.customerName.toLowerCase().includes(q) || s.memoNo.toLowerCase().includes(q) || (s.customerPhone && s.customerPhone.includes(q))) && (state.salesDueFilter === 'all' ? true : state.salesDueFilter === 'due_only' ? s.dueAmount > 0 : s.dueAmount === 0) && (state.salesDateMode === 'all' ? true : state.salesDateMode === 'today' ? extractSaleDateKey(s.date) === todayKey : extractSaleDateKey(s.date) === state.salesFilterDate));
   wrap.innerHTML = buildHistoryTableHtml(filtered);
 };
 
@@ -3094,6 +3284,23 @@ window.revertSaleRecord = async function(saleId) {
   state.sales = state.sales.filter((s) => s.id !== String(saleId));
   await deleteSaleFromDb(saleId);
   showToast(`${sale.memoNo} ${state.lang === 'bn' ? 'বাতিল ও স্টক ফেরত সম্পন্ন' : 'reverted & restocked'}`, 'info');
+  render();
+};
+
+window.revertSalesGroup = async function(saleIdsCsv) {
+  if (!(await requireSupervisorAccess())) return;
+  const idSet = new Set(String(saleIdsCsv || '').split(',').map((id) => id.trim()).filter(Boolean));
+  const targetSales = state.sales.filter((s) => idSet.has(String(s.id)));
+  if (targetSales.length === 0) return;
+  for (const sale of targetSales) {
+    for (const it of sale.items || []) {
+      const prod = state.products.find((p) => p.id === it.productId);
+      if (prod) { prod.stock += Number(it.quantity || 0); await updateProductStockInDb(prod.id, prod.stock); }
+    }
+    await deleteSaleFromDb(sale.id);
+  }
+  state.sales = state.sales.filter((s) => !idSet.has(String(s.id)));
+  showToast(`${targetSales.length} ${state.lang === 'bn' ? 'টি মেমো বাতিল ও স্টক ফেরত সম্পন্ন' : 'memos reverted & restocked'}`, 'info');
   render();
 };
 
@@ -3313,9 +3520,7 @@ function renderAnalytics(container) {
 }
 
 // ----------------- MODALS: INVOICE, PRODUCT, CUSTOMER PHOTOS, FONT -----------------
-window.showInvoiceModal = function(saleId) {
-  const sale = state.sales.find((s) => s.id === String(saleId));
-  if (!sale) return;
+function renderInvoiceModalHtml(sale) {
   const isBn = state.lang === 'bn';
   const overlay = document.getElementById('invoice-modal-overlay');
   const box = document.getElementById('printable-cash-memo');
@@ -3338,12 +3543,45 @@ window.showInvoiceModal = function(saleId) {
       <tbody>${(sale.items || []).map((it) => `<tr style="border-bottom:1px solid #e2e8f0;"><td style="padding:8px;"><strong>${esc(cleanProductTitle(it.productName))}</strong></td><td style="padding:8px; text-align:center;" class="font-mono">${it.quantity} ${esc(it.unit)}</td><td style="padding:8px; text-align:right;" class="font-mono">৳${it.sellPrice}</td><td style="padding:8px; text-align:right; font-weight:700;" class="font-mono">৳${it.totalAmount}</td></tr>`).join('')}</tbody>
     </table>
     <div style="text-align:right; font-size:0.95rem; color:#0f172a;">
+      ${sale.discount > 0 ? `<div>${isBn ? 'ছাড়:' : 'Discount:'} <span class="font-mono">- ${formatTaka(sale.discount)}</span></div>` : ''}
       <div><strong>${isBn ? 'সর্বমোট প্রদেয়:' : 'Net Payable:'}</strong> <span class="font-mono">${formatTaka(sale.netPayable)}</span></div>
       <div>${isBn ? 'পরিশোধিত:' : 'Paid:'} <span class="font-mono" style="color:#059669">${formatTaka(sale.paidAmount)}</span></div>
       ${sale.dueAmount > 0 ? `<div style="color:#e11d48"><strong>${isBn ? 'বাকি:' : 'Due:'}</strong> <span class="font-mono">${formatTaka(sale.dueAmount)}</span></div>` : ''}
     </div>
   `;
   overlay.classList.add('active');
+}
+window.showInvoiceModal = function(saleId) {
+  const sale = state.sales.find((s) => s.id === String(saleId));
+  if (!sale) return;
+  renderInvoiceModalHtml(sale);
+};
+window.showCombinedInvoiceModal = function(saleIdsCsv) {
+  const idSet = new Set(String(saleIdsCsv || '').split(',').map((id) => id.trim()).filter(Boolean));
+  const matched = state.sales.filter((s) => idSet.has(String(s.id)));
+  if (matched.length === 0) return;
+  if (matched.length === 1) {
+    renderInvoiceModalHtml(matched[0]);
+    return;
+  }
+  const grouped = groupSalesByCustomer(matched);
+  const g = grouped[0];
+  if (!g) return;
+  renderInvoiceModalHtml({
+    id: g.saleIds[0],
+    memoNo: g.memoNos.join(', '),
+    customerName: g.customerName,
+    customerPhone: g.customerPhone,
+    Image: g.Image,
+    date: g.latestDate,
+    paymentMethod: g.paymentMethodLabel,
+    items: g.invoiceItems,
+    totalAmount: g.totalAmount,
+    discount: g.discount,
+    netPayable: g.netPayable,
+    paidAmount: g.paidAmount,
+    dueAmount: g.dueAmount,
+  });
 };
 window.closeInvoiceModal = () => document.getElementById('invoice-modal-overlay')?.classList.remove('active');
 window.printInvoice = () => window.print();
