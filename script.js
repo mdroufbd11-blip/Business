@@ -524,6 +524,90 @@ function toBengaliDigits(value) {
   return String(value).replace(/\d/g, (d) => BN_DIGITS_MAP[Number(d)]);
 }
 
+const BN_WEEKDAYS = ['রবিবার', 'সোমবার', 'মঙ্গলবার', 'বুধবার', 'বৃহস্পতিবার', 'শুক্রবার', 'শনিবার'];
+
+function parseSaleDateParts(dateStr) {
+  const raw = String(dateStr || '').trim();
+  if (!raw) return { dateKey: '', dateBn: '-', weekdayBn: '', timeBn: '', hasTime: false };
+
+  let gYear = 0, gMonth = 0, gDay = 0, hour = null, minute = null;
+  const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s]+(\d{1,2}):(\d{2}))?/);
+  if (isoMatch) {
+    gYear = Number(isoMatch[1]);
+    gMonth = Number(isoMatch[2]);
+    gDay = Number(isoMatch[3]);
+    if (isoMatch[4] !== undefined && isoMatch[5] !== undefined) {
+      hour = Number(isoMatch[4]);
+      minute = Number(isoMatch[5]);
+    }
+  } else {
+    const parsed = new Date(raw);
+    if (!isNaN(parsed.getTime())) {
+      gYear = parsed.getFullYear();
+      gMonth = parsed.getMonth() + 1;
+      gDay = parsed.getDate();
+      hour = parsed.getHours();
+      minute = parsed.getMinutes();
+    }
+  }
+
+  if (!gYear || !gMonth || !gDay) {
+    return { dateKey: '', dateBn: raw, weekdayBn: '', timeBn: '', hasTime: false };
+  }
+
+  const dObj = new Date(gYear, gMonth - 1, gDay);
+  const weekdayBn = BN_WEEKDAYS[dObj.getDay()] || '';
+  const monthName = GREG_MONTHS_BN[gMonth - 1] || '';
+  const dateBn = `${toBengaliDigits(gDay)} ${monthName} ${toBengaliDigits(gYear)}`;
+  const dateKey = `${gYear}-${String(gMonth).padStart(2, '0')}-${String(gDay).padStart(2, '0')}`;
+
+  let timeBn = '';
+  let hasTime = false;
+  if (hour !== null && minute !== null && !isNaN(hour) && !isNaN(minute)) {
+    hasTime = true;
+    const period = hour < 4 ? 'রাত' : hour < 12 ? 'সকাল' : hour < 15 ? 'দুপুর' : hour < 18 ? 'বিকাল' : hour < 20 ? 'সন্ধ্যা' : 'রাত';
+    const hour12 = hour % 12 === 0 ? 12 : hour % 12;
+    timeBn = `${period} ${toBengaliDigits(String(hour12).padStart(2, '0'))}:${toBengaliDigits(String(minute).padStart(2, '0'))}`;
+  }
+  return { dateKey, dateBn, weekdayBn, timeBn, hasTime };
+}
+
+function getProductChipClass(productName, category) {
+  const text = `${String(category || '')} ${String(productName || '')}`.toLowerCase();
+  if (text.includes('ক্যারেট') || text.includes('crate')) return 'prod-chip-crate';
+  if (text.includes('কার্টুন') || text.includes('কার্টন') || text.includes('carton')) return 'prod-chip-carton';
+  if (text.includes('বেল্ট') || text.includes('belt') || text.includes('রশি') || text.includes('সুতলি')) return 'prod-chip-belt';
+  if (text.includes('কাগজ') || text.includes('পেপার') || text.includes('নিউজপ্রিন্ট') || text.includes('রিম') || text.includes('paper') || text.includes('newsprint')) return 'prod-chip-paper';
+  if (text.includes('পানি') || text.includes('water')) return 'prod-chip-sack-water';
+  if (text.includes('নেট') || text.includes('net')) return 'prod-chip-sack-net';
+  if (text.includes('নিল') || text.includes('নীল') || text.includes('blue')) return 'prod-chip-sack-blue';
+  if (text.includes('বস্তা') || text.includes('sack')) return 'prod-chip-sack-white';
+  return 'prod-chip-other';
+}
+
+function renderSaleDateMetaHtml(dateStr) {
+  const p = parseSaleDateParts(dateStr);
+  return `<div class="sale-date-stack">
+    <span class="meta-chip meta-chip-date">📅 ${esc(p.dateBn)}</span>
+    <div class="sale-date-subrow">
+      ${p.weekdayBn ? `<span class="meta-chip meta-chip-day">${esc(p.weekdayBn)}</span>` : ''}
+      ${p.timeBn ? `<span class="meta-chip meta-chip-time">🕒 ${esc(p.timeBn)}</span>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderSaleProductChipsHtml(items) {
+  const list = items || [];
+  if (list.length === 0) return '<span style="color:var(--color-text-muted)">-</span>';
+  return `<div class="sale-product-chips">${list.map((it) => {
+    const title = cleanProductTitle(it.productName) || String(it.productName || 'পণ্য');
+    const cls = getProductChipClass(title, it.category);
+    const qtyStr = toBengaliDigits(Number(Number(it.quantity || 0).toFixed(2)));
+    const priceStr = Number(it.totalAmount || 0) > 0 ? `৳ ${toBengaliDigits(Math.round(Number(it.totalAmount)).toLocaleString('en-US'))}` : '';
+    return `<span class="prod-chip ${cls}"><span class="prod-chip-dot"></span><span class="prod-chip-name">${esc(title)}</span><span class="prod-chip-qty">${esc(qtyStr)} ${esc(it.unit || 'পিস')}</span>${priceStr ? `<span class="prod-chip-price">${esc(priceStr)}</span>` : ''}</span>`;
+  }).join('')}</div>`;
+}
+
 const BN_MONTHS = [
   'বৈশাখ', 'জ্যৈষ্ঠ', 'আষাঢ়', 'শ্রাবণ', 'ভাদ্র', 'আশ্বিন',
   'কার্তিক', 'অগ্রহায়ণ', 'পৌষ', 'মাঘ', 'ফাল্গুন', 'চৈত্র',
@@ -739,6 +823,7 @@ function groupSalesByCustomer(salesList) {
         } else {
           itemMap.set(key, {
             productName: title,
+            category: it.category || '',
             unit,
             quantity: Number(qty.toFixed(2)),
             totalAmount: Number(it.totalAmount || 0),
@@ -2577,24 +2662,19 @@ function renderDashboard(container) {
       </div>
       ${groupedSessionSales.length === 0
         ? `<div style="padding:32px; text-align:center; color:var(--color-text-muted); font-weight:700;">${isBn ? `${sessionDate} তারিখে এখনো কোনো বিক্রি রেকর্ড হয়নি।` : `No sales recorded on ${sessionDate}.`}</div>`
-        : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'মেমো নং' : 'Memo'}</th><th>${isBn ? 'তারিখ ও সময়' : 'Date'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Total'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-center">${isBn ? 'পেমেন্ট' : 'Payment'}</th><th class="text-center">${isBn ? 'রসিদ' : 'Memo'}</th></tr></thead><tbody>
+        : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'তারিখ · বার · সময়' : 'Date · Day · Time'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'বিক্রিত পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Total'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-center">${isBn ? 'পেমেন্ট অবস্থা' : 'Payment'}</th><th class="text-center">${isBn ? 'রসিদ' : 'Receipt'}</th></tr></thead><tbody>
           ${groupedSessionSales.slice(0, 25).map((group) => {
             const memoClick = group.saleIds.length > 1
               ? `showCombinedInvoiceModal('${esc(group.saleIds.join(','))}')`
               : `showInvoiceModal('${esc(group.saleIds[0])}')`;
-            const itemsSummary = group.mergedItems.map((it) => `${it.productName} (${it.quantity} ${it.unit})`).join(', ') || '-';
-            return `<tr>
-            <td class="font-mono nowrap-cell" style="font-weight:800">
-              <div>${esc(group.latestMemoNo)}</div>
-              ${group.salesCount > 1 ? `<div style="font-size:0.78rem; font-weight:700; color:var(--color-text-subtle)">${group.salesCount} ${isBn ? 'টি মেমো' : 'memos'}</div>` : ''}
-            </td>
-            <td class="nowrap-cell" style="color:var(--color-text-subtle)">${esc(group.latestDate)}</td>
-            <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div><div style="font-weight:700">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
-            <td>${esc(itemsSummary)}</td>
+            return `<tr style="vertical-align:top;">
+            <td class="nowrap-cell">${renderSaleDateMetaHtml(group.latestDate)}</td>
+            <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div><div style="font-weight:800">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
+            <td>${renderSaleProductChipsHtml(group.mergedItems)}</td>
             <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800">${formatTaka(group.netPayable)}</td>
             <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(group.profit)}</td>
-            <td class="text-center nowrap-cell"><div>${esc(group.paymentMethodLabel)}</div>${group.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.85rem; font-weight:700">${isBn ? 'বাকি:' : 'Due:'} ৳${group.dueAmount}</div>` : ''}</td>
-            <td class="text-center nowrap-cell"><button type="button" class="btn btn-outline btn-sm" onclick="${memoClick}">👁️ ${isBn ? 'মেমো' : 'Memo'}</button></td>
+            <td class="text-center nowrap-cell"><div>${esc(group.paymentMethodLabel)}</div>${group.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.82rem; font-weight:800">${isBn ? 'বাকি:' : 'Due:'} ৳${group.dueAmount}</div>` : `<div style="color:var(--color-primary); font-size:0.78rem; font-weight:800">${isBn ? 'পরিশোধিত' : 'Paid'}</div>`}</td>
+            <td class="text-center nowrap-cell"><button type="button" class="btn btn-outline btn-sm" onclick="${memoClick}">👁️ ${isBn ? 'রসিদ' : 'Receipt'}</button></td>
           </tr>`;
           }).join('')}
         </tbody></table></div>`}
@@ -3083,7 +3163,7 @@ window.handlePosSubmit = async function(e) {
     state.posPaidAmount = '';
     state.posNote = '';
 
-    showToast(`${isBn ? 'বিক্রি সফল হয়েছে!' : 'Sale confirmed!'} (${savedSale.memoNo})`, 'success');
+    showToast(`${isBn ? 'বিক্রি সফলভাবে সংরক্ষিত হয়েছে!' : 'Sale confirmed!'}`, 'success');
     pendingInvoiceId = savedSale.id;
   } finally {
     state.isSubmitting = false;
@@ -3272,13 +3352,13 @@ function renderHistory(container) {
   container.innerHTML = `
     ${renderSyncNoticeBanner()}
     <div class="kpi-grid">
-      <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'মোট বিক্রি' : 'Revenue'}</span></div><div class="kpi-value tabular-nums">${formatTaka(totalRev)}</div><div class="kpi-subtext">${grouped.length} ${isBn ? 'জন কাস্টমার' : 'customers'} · ${filtered.length} ${isBn ? 'টি মেমো' : 'memos'}</div></div>
+      <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'মোট বিক্রি' : 'Revenue'}</span></div><div class="kpi-value tabular-nums">${formatTaka(totalRev)}</div><div class="kpi-subtext">${grouped.length} ${isBn ? 'জন কাস্টমার' : 'customers'} · ${filtered.length} ${isBn ? 'টি বিক্রি' : 'sales'}</div></div>
       <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'নীট লাভ' : 'Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatProfitValue(totalProf)}</div><div class="kpi-subtext">${formatProfitMargin(marginPct)} ${isBn ? 'মার্জিন' : 'margin'}</div></div>
       <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'বাকি পাওনা' : 'Due'}</span></div><div class="kpi-value tabular-nums" style="color:${totalDue > 0 ? 'var(--color-warning)' : 'inherit'}">${formatTaka(totalDue)}</div><div class="kpi-subtext">${isBn ? 'ফিল্টারকৃত বকেয়া' : 'Filtered due'}</div></div>
     </div>
     <div class="panel">
       <div class="panel-header" style="flex-wrap:wrap; gap:10px;">
-        <input type="text" class="form-control" style="max-width:260px;" placeholder="${isBn ? 'কাস্টমার বা মেমো দিয়ে খুঁজুন...' : 'Search...'}" value="${esc(state.salesSearchTerm)}" oninput="state.salesSearchTerm=this.value; renderHistoryTableOnly()" />
+        <input type="text" class="form-control" style="max-width:260px;" placeholder="${isBn ? 'কাস্টমার বা পণ্যের নাম দিয়ে খুঁজুন...' : 'Search customer or product...'}" value="${esc(state.salesSearchTerm)}" oninput="state.salesSearchTerm=this.value; renderHistoryTableOnly()" />
         <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
           <button type="button" class="chip ${state.salesDateMode === 'today' ? 'active' : ''}" onclick="state.salesDateMode='today'; render()">${isBn ? 'আজকের সেশন' : 'Today'}</button>
           <button type="button" class="chip ${state.salesDateMode === 'date' ? 'active' : ''}" onclick="state.salesDateMode='date'; render()">${isBn ? 'তারিখ অনুযায়ী' : 'By Date'}</button>
@@ -3298,31 +3378,26 @@ function renderHistory(container) {
 function buildHistoryTableHtml(filtered) {
   const isBn = state.lang === 'bn';
   const grouped = groupSalesByCustomer(filtered);
-  return `<table class="data-table"><thead><tr><th>${isBn ? 'মেমো' : 'Memo'}</th><th>${isBn ? 'তারিখ' : 'Date'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Amount'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'অ্যাকশন' : 'Actions'}</th></tr></thead><tbody>
-    ${grouped.length === 0 ? `<tr><td colspan="7" style="text-align:center; padding:32px; color:var(--color-text-muted)">${isBn ? 'নির্বাচিত ফিল্টারে কোনো বিক্রি পাওয়া যায়নি' : 'No matching sales'}</td></tr>` : grouped.map((group) => {
+  return `<table class="data-table"><thead><tr><th>${isBn ? 'তারিখ · বার · সময়' : 'Date · Day · Time'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'বিক্রিত পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Amount'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'রসিদ' : 'Receipt'}</th></tr></thead><tbody>
+    ${grouped.length === 0 ? `<tr><td colspan="6" style="text-align:center; padding:32px; color:var(--color-text-muted)">${isBn ? 'নির্বাচিত ফিল্টারে কোনো বিক্রি পাওয়া যায়নি' : 'No matching sales'}</td></tr>` : grouped.map((group) => {
       const memoClick = group.saleIds.length > 1
         ? `showCombinedInvoiceModal('${esc(group.saleIds.join(','))}')`
         : `showInvoiceModal('${esc(group.saleIds[0])}')`;
       const deleteClick = group.saleIds.length > 1
         ? `revertSalesGroup('${esc(group.saleIds.join(','))}')`
         : `revertSaleRecord('${esc(group.saleIds[0])}')`;
-      const itemsSummary = group.mergedItems.map((it) => `${it.productName} (${it.quantity} ${it.unit})`).join(', ') || '-';
-      return `<tr>
-      <td class="font-mono nowrap-cell" style="font-weight:700">
-        <div>${esc(group.latestMemoNo)}</div>
-        ${group.salesCount > 1 ? `<div style="font-size:0.78rem; font-weight:700; color:var(--color-text-subtle)">${group.salesCount} ${isBn ? 'টি মেমো' : 'memos'}</div>` : ''}
-      </td>
-      <td class="nowrap-cell" style="color:var(--color-text-subtle)">${esc(group.latestDate)}</td>
-      <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div><div style="font-weight:700">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
-      <td>${esc(itemsSummary)}</td>
-      <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:700">
+      return `<tr style="vertical-align:top;">
+      <td class="nowrap-cell">${renderSaleDateMetaHtml(group.latestDate)}</td>
+      <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div><div style="font-weight:800">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
+      <td>${renderSaleProductChipsHtml(group.mergedItems)}</td>
+      <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800">
         <div>${formatTaka(group.netPayable)}</div>
-        ${group.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.78rem; font-weight:700">${isBn ? 'বাকি:' : 'Due:'} ৳${group.dueAmount}</div>` : ''}
+        ${group.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.78rem; font-weight:800">${isBn ? 'বাকি:' : 'Due:'} ৳${group.dueAmount}</div>` : `<div style="color:var(--color-primary); font-size:0.76rem; font-weight:800">${isBn ? 'পরিশোধিত' : 'Paid'}</div>`}
       </td>
       <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:700; color:var(--color-primary)">${formatProfitValue(group.profit)}</td>
       <td class="text-right nowrap-cell">
         <div style="display:inline-flex; align-items:center; justify-content:flex-end; gap:6px;">
-          <button type="button" class="btn btn-outline btn-sm" onclick="${memoClick}">👁️ ${isBn ? 'মেমো' : 'Memo'}</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="${memoClick}">👁️ ${isBn ? 'রসিদ' : 'Receipt'}</button>
           ${isSupervisorUser() ? `<button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger)" onclick="${deleteClick}">🗑️</button>` : ''}
         </div>
       </td>
@@ -3336,7 +3411,7 @@ window.renderHistoryTableOnly = function() {
   if (!wrap) return;
   const todayKey = getLocalDateKey();
   const q = state.salesSearchTerm.toLowerCase();
-  const filtered = state.sales.filter((s) => (!q || s.customerName.toLowerCase().includes(q) || s.memoNo.toLowerCase().includes(q) || (s.customerPhone && s.customerPhone.includes(q))) && (state.salesDueFilter === 'all' ? true : state.salesDueFilter === 'due_only' ? s.dueAmount > 0 : s.dueAmount === 0) && (state.salesDateMode === 'all' ? true : state.salesDateMode === 'today' ? extractSaleDateKey(s.date) === todayKey : extractSaleDateKey(s.date) === state.salesFilterDate));
+  const filtered = state.sales.filter((s) => (!q || s.customerName.toLowerCase().includes(q) || s.memoNo.toLowerCase().includes(q) || (s.customerPhone && s.customerPhone.includes(q)) || (s.items || []).some((it) => String(it.productName || '').toLowerCase().includes(q))) && (state.salesDueFilter === 'all' ? true : state.salesDueFilter === 'due_only' ? s.dueAmount > 0 : s.dueAmount === 0) && (state.salesDateMode === 'all' ? true : state.salesDateMode === 'today' ? extractSaleDateKey(s.date) === todayKey : extractSaleDateKey(s.date) === state.salesFilterDate));
   wrap.innerHTML = buildHistoryTableHtml(filtered);
 };
 
@@ -3350,7 +3425,7 @@ window.revertSaleRecord = async function(saleId) {
   }
   state.sales = state.sales.filter((s) => s.id !== String(saleId));
   await deleteSaleFromDb(saleId);
-  showToast(`${sale.memoNo} ${state.lang === 'bn' ? 'বাতিল ও স্টক ফেরত সম্পন্ন' : 'reverted & restocked'}`, 'info');
+  showToast(`${state.lang === 'bn' ? 'বিক্রি বাতিল ও স্টক ফেরত সম্পন্ন' : 'Sale reverted & restocked'}`, 'info');
   render();
 };
 
@@ -3367,7 +3442,7 @@ window.revertSalesGroup = async function(saleIdsCsv) {
     await deleteSaleFromDb(sale.id);
   }
   state.sales = state.sales.filter((s) => !idSet.has(String(s.id)));
-  showToast(`${targetSales.length} ${state.lang === 'bn' ? 'টি মেমো বাতিল ও স্টক ফেরত সম্পন্ন' : 'memos reverted & restocked'}`, 'info');
+  showToast(`${targetSales.length} ${state.lang === 'bn' ? 'টি বিক্রি বাতিল ও স্টক ফেরত সম্পন্ন' : 'sales reverted & restocked'}`, 'info');
   render();
 };
 
@@ -4016,8 +4091,8 @@ function renderAnalytics(container) {
               ${ds.itemBreakdown.length === 0 ? `<p style="color:var(--color-text-muted)">${isBn ? 'এই দিনে কোনো পণ্য বিক্রি হয়নি' : 'No items sold'}</p>` : `<table class="data-table"><thead><tr><th>${isBn ? 'পণ্য' : 'Product'}</th><th class="text-right">${isBn ? 'পরিমাণ' : 'Qty'}</th><th class="text-right">${isBn ? 'টাকা' : 'Total'}</th></tr></thead><tbody>${ds.itemBreakdown.map((it) => `<tr><td><div class="product-name-flex">${renderProductThumbHtml(null, 'thumb-xs', it.name)}<strong>${esc(it.name)}</strong></div></td><td class="text-right font-mono">${Number(it.qty.toFixed(2))} ${esc(it.unit)}</td><td class="text-right font-mono" style="font-weight:800">${formatTaka(it.amount)}</td></tr>`).join('')}</tbody></table>`}
             </div>
             <div>
-              <h4 style="margin-bottom:10px; font-weight:800;">${isBn ? 'গ্রাহক ও মেমো তালিকা' : 'Memos'}</h4>
-              ${dailySales.length === 0 ? `<p style="color:var(--color-text-muted)">${isBn ? 'কোনো মেমো নেই' : 'No memos'}</p>` : dailySales.map((s) => `<div style="padding:10px 12px; margin-bottom:8px; border:1px solid var(--color-border); border-radius:10px; display:flex; justify-content:space-between; align-items:center; gap:10px;"><div style="display:flex; align-items:center; gap:10px; min-width:0;">${renderAvatarSvg(null, 36, s.customerName, s.Image)}<div style="min-width:0;"><strong>${esc(s.customerName)}</strong> <span class="font-mono" style="font-size:0.85rem; color:var(--color-text-subtle)">(${esc(s.memoNo)})</span><div style="font-size:0.85rem; color:var(--color-text-muted)">${esc((s.items || []).map((it) => `${cleanProductTitle(it.productName)} ${it.quantity} ${it.unit}`).join(', '))}</div></div></div><div class="text-right"><div class="font-mono" style="font-weight:800">${formatTaka(s.netPayable)}</div><button type="button" class="btn btn-outline btn-sm" onclick="showInvoiceModal('${esc(s.id)}')">👁️ ${isBn ? 'মেমো' : 'Memo'}</button></div></div>`).join('')}
+              <h4 style="margin-bottom:10px; font-weight:800;">${isBn ? 'গ্রাহক ও বিক্রয় তালিকা' : 'Sales List'}</h4>
+              ${dailySales.length === 0 ? `<p style="color:var(--color-text-muted)">${isBn ? 'কোনো বিক্রয় নেই' : 'No sales'}</p>` : dailySales.map((s) => `<div style="padding:12px; margin-bottom:8px; border:1px solid var(--color-border); border-radius:12px; display:flex; justify-content:space-between; align-items:flex-start; gap:10px;"><div style="display:flex; align-items:flex-start; gap:10px; min-width:0; flex:1;">${renderAvatarSvg(null, 36, s.customerName, s.Image)}<div style="min-width:0; flex:1;"><div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:6px;"><strong>${esc(s.customerName)}</strong>${renderSaleDateMetaHtml(s.date)}</div>${renderSaleProductChipsHtml(s.items)}</div></div><div class="text-right" style="flex-shrink:0;"><div class="font-mono" style="font-weight:800; margin-bottom:6px;">${formatTaka(s.netPayable)}</div><button type="button" class="btn btn-outline btn-sm" onclick="showInvoiceModal('${esc(s.id)}')">👁️ ${isBn ? 'রসিদ' : 'Receipt'}</button></div></div>`).join('')}
             </div>
           </div>
         </div>
@@ -4052,7 +4127,7 @@ function renderAnalytics(container) {
       <div class="panel" style="margin-bottom:20px;">
         <div class="panel-header panel-header-indigo" style="color:#fff; flex-wrap:wrap; gap:8px;">
           <span class="panel-title">📈 ${isBn ? 'গত ৭ দিনের সারসংক্ষেপ' : 'Weekly (7 Days)'} — ${filterLabel}</span>
-          <span style="font-weight:800;">${isAll ? `${ws.uniqueCustomersCount} ${isBn ? 'জন গ্রাহক · ' : 'customers · '}` : ''}${ws.count} ${isBn ? 'টি মেমো' : 'memos'}</span>
+          <span style="font-weight:800;">${isAll ? `${ws.uniqueCustomersCount} ${isBn ? 'জন গ্রাহক · ' : 'customers · '}` : ''}${ws.count} ${isBn ? 'টি বিক্রি' : 'sales'}</span>
         </div>
         <div class="panel-body">
           <div class="kpi-grid" style="margin-bottom:18px;">
@@ -4080,7 +4155,7 @@ function renderAnalytics(container) {
           <h4 style="margin-bottom:10px; font-weight:800;">📦 ${isBn ? 'মাসিক পণ্যভিত্তিক সম্মিলিত বিক্রি' : 'Monthly Product Breakdown'} (${filterLabel})</h4>
           ${renderProductBreakdownTable(ms, isBn ? 'এই মাসে কোনো পণ্য বিক্রি হয়নি।' : 'No items sold this month.')}
           <h4 style="margin-bottom:10px; font-weight:800;">📅 ${isBn ? 'তারিখ অনুযায়ী বিক্রয় তালিকা' : 'Daily Breakdown'}</h4>
-          ${monthDays.length === 0 ? `<p style="color:var(--color-text-muted)">${isBn ? 'এই মাসে কোনো বিক্রয়ের তথ্য নেই' : 'No sales this month'}</p>` : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'তারিখ' : 'Date'}</th><th class="text-center">${isBn ? 'মেমো' : 'Memos'}</th><th class="text-right">${isBn ? 'বিক্রি' : 'Revenue'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'বাকি' : 'Due'}</th></tr></thead><tbody>${monthDays.map((r) => `<tr><td class="font-mono nowrap-cell" style="font-weight:800">${r.dateKey}</td><td class="text-center font-mono nowrap-cell">${r.summary.count}</td><td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800">${formatTaka(r.summary.totalRevenue)}</td><td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(r.summary.totalProfit)}</td><td class="text-right font-mono nowrap-cell tabular-nums">${formatTaka(r.summary.totalDue)}</td></tr>`).join('')}</tbody></table></div>`}
+          ${monthDays.length === 0 ? `<p style="color:var(--color-text-muted)">${isBn ? 'এই মাসে কোনো বিক্রয়ের তথ্য নেই' : 'No sales this month'}</p>` : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'তারিখ' : 'Date'}</th><th class="text-center">${isBn ? 'সংখ্যা' : 'Count'}</th><th class="text-right">${isBn ? 'বিক্রি' : 'Revenue'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'বাকি' : 'Due'}</th></tr></thead><tbody>${monthDays.map((r) => `<tr><td class="font-mono nowrap-cell" style="font-weight:800">${r.dateKey}</td><td class="text-center font-mono nowrap-cell">${r.summary.count}</td><td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800">${formatTaka(r.summary.totalRevenue)}</td><td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(r.summary.totalProfit)}</td><td class="text-right font-mono nowrap-cell tabular-nums">${formatTaka(r.summary.totalDue)}</td></tr>`).join('')}</tbody></table></div>`}
         </div>
       </div>
     `;
@@ -4119,15 +4194,15 @@ function renderAnalytics(container) {
         </div>
         <div class="panel-body">
           <div class="kpi-grid">
-            <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isAll ? (isBn ? 'গ্রাহক ও মেমো' : 'Customers & Memos') : (isBn ? 'মোট মেমো' : 'Orders')}</span></div><div class="kpi-value tabular-nums">${cs.count}</div>${isAll ? `<div class="kpi-subtext">${cs.uniqueCustomersCount} ${isBn ? 'জন গ্রাহক' : 'customers'}</div>` : ''}</div>
+            <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isAll ? (isBn ? 'গ্রাহক ও বিক্রি' : 'Customers & Sales') : (isBn ? 'মোট বিক্রি সংখ্যা' : 'Orders')}</span></div><div class="kpi-value tabular-nums">${cs.count}</div>${isAll ? `<div class="kpi-subtext">${cs.uniqueCustomersCount} ${isBn ? 'জন গ্রাহক' : 'customers'}</div>` : ''}</div>
             <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'মোট বিক্রি' : 'Total Sales'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(cs.totalRevenue)}</div></div>
             <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'মোট লাভ' : 'Total Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(cs.totalProfit)}</div></div>
             <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'মোট বাকি' : 'Due'}</span></div><div class="kpi-value tabular-nums" style="color:${cs.totalDue > 0 ? 'var(--color-danger)' : 'inherit'}">${formatTaka(cs.totalDue)}</div></div>
           </div>
           <h4 style="margin-bottom:10px; font-weight:800;">${esc(displayLabel)} — ${isBn ? 'পণ্য অনুযায়ী মোট বিক্রির হিসাব' : 'Combined Item Breakdown'}</h4>
           ${renderProductBreakdownTable(cs, isBn ? 'এই সময়ে কোনো পণ্য বিক্রির তথ্য নেই।' : 'No items sold in this period.')}
-          <h4 style="margin-bottom:10px; font-weight:800;">${isBn ? 'মেমো তালিকা' : 'Memos'} (${custSales.length})</h4>
-          ${custSales.length === 0 ? `<p style="color:var(--color-text-muted);">${isBn ? 'কোনো মেমো পাওয়া যায়নি' : 'No memos found'}</p>` : custSales.map((s) => `<div style="padding:10px 14px; margin-bottom:8px; border:1px solid var(--color-border); border-radius:10px; display:flex; justify-content:space-between; align-items:center; gap:10px;"><div><strong class="font-mono">${esc(s.memoNo)}</strong> ${isAll ? `· <strong>${esc(s.customerName)}</strong>` : ''} · <span style="font-size:0.875rem; color:var(--color-text-subtle)">${esc(s.date)}</span><div style="font-size:0.9rem;">${esc((s.items || []).map((it) => `${cleanProductTitle(it.productName)} (${it.quantity} ${it.unit})`).join(', '))}</div></div><div class="text-right"><div class="font-mono" style="font-weight:800">${formatTaka(s.netPayable)}</div><button type="button" class="btn btn-outline btn-sm" style="margin-top:4px;" onclick="showInvoiceModal('${esc(s.id)}')">👁️ মেমো</button></div></div>`).join('')}
+          <h4 style="margin-bottom:10px; font-weight:800;">${isBn ? 'বিক্রয় তালিকা' : 'Sales List'} (${custSales.length})</h4>
+          ${custSales.length === 0 ? `<p style="color:var(--color-text-muted);">${isBn ? 'কোনো বিক্রয় পাওয়া যায়নি' : 'No sales found'}</p>` : custSales.map((s) => `<div style="padding:12px 14px; margin-bottom:8px; border:1px solid var(--color-border); border-radius:12px; display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap;"><div style="flex:1; min-width:220px;"><div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px;">${isAll ? `<strong>${esc(s.customerName)}</strong>` : ''}${renderSaleDateMetaHtml(s.date)}</div>${renderSaleProductChipsHtml(s.items)}</div><div class="text-right" style="flex-shrink:0;"><div class="font-mono" style="font-weight:800; font-size:1.02rem;">${formatTaka(s.netPayable)}</div><button type="button" class="btn btn-outline btn-sm" style="margin-top:6px;" onclick="showInvoiceModal('${esc(s.id)}')">👁️ ${isBn ? 'রসিদ' : 'Receipt'}</button></div></div>`).join('')}
         </div>
       </div>
     `;
@@ -4146,32 +4221,73 @@ function renderAnalytics(container) {
 
 // ----------------- MODALS: INVOICE, PRODUCT, CUSTOMER PHOTOS, FONT -----------------
 function renderInvoiceModalHtml(sale) {
-  const isBn = state.lang === 'bn';
   const overlay = document.getElementById('invoice-modal-overlay');
   const box = document.getElementById('printable-cash-memo');
   if (!overlay || !box) return;
 
+  const dp = parseSaleDateParts(sale.date);
+  const isPaidFull = Number(sale.dueAmount || 0) <= 0;
+  const items = sale.items || [];
+
   box.innerHTML = `
-    <div style="text-align:center; border-bottom:1px dashed #94a3b8; padding-bottom:14px; margin-bottom:14px;">
-      <h2 style="font-size:1.5rem; font-weight:800; color:#0f172a;">${isBn ? 'মেসার্স কৃষি প্যাকেজিং ও আড়ত' : 'M/S AGRI PACKAGING'}</h2>
-      <p style="font-size:0.875rem; color:#475569">${isBn ? 'মোবাইল: ০১৭১২-৩৪৫৬৭৮, ০১৮১২-৩৪৫৬৭৮' : 'Mobile: 01712-345678'}</p>
-    </div>
-    <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; font-size:0.9rem; background:#f8fafc; padding:12px; border-radius:8px; margin-bottom:14px; color:#0f172a;">
-      <div style="display:flex; align-items:center; gap:10px;">
-        ${renderAvatarSvg(null, 42, sale.customerName, sale.Image)}
-        <div><div>${isBn ? 'কাস্টমার:' : 'Customer:'}</div><strong>${esc(sale.customerName)}</strong><div>${esc(sale.customerPhone || '')}</div></div>
+    <div class="clean-receipt-wrap">
+      <div class="clean-receipt-customer">
+        <div class="no-print">${renderAvatarSvg(null, 44, sale.customerName, sale.Image)}</div>
+        <div style="min-width:0;">
+          <div style="font-size:0.75rem; font-weight:700; color:var(--color-text-subtle);">ক্রেতা</div>
+          <div style="font-size:1.2rem; font-weight:800; color:var(--color-text-main);">${esc(sale.customerName)}</div>
+          ${sale.customerPhone ? `<div class="font-mono" style="font-size:0.84rem; color:var(--color-text-muted);">${esc(sale.customerPhone)}</div>` : ''}
+        </div>
       </div>
-      <div style="text-align:right;"><div class="font-mono"><strong>${esc(sale.memoNo)}</strong></div><div>${esc(sale.date)}</div><div>${esc(sale.paymentMethod)}</div></div>
-    </div>
-    <table style="width:100%; border-collapse:collapse; font-size:0.9rem; margin-bottom:14px; color:#0f172a;">
-      <thead><tr style="background:#f1f5f9; border-bottom:2px solid #cbd5e1;"><th style="padding:8px; text-align:left;">${isBn ? 'পণ্য' : 'Product'}</th><th style="padding:8px; text-align:center;">${isBn ? 'পরিমাণ' : 'Qty'}</th><th style="padding:8px; text-align:right;">${isBn ? 'দর' : 'Rate'}</th><th style="padding:8px; text-align:right;">${isBn ? 'মোট' : 'Total'}</th></tr></thead>
-      <tbody>${(sale.items || []).map((it) => `<tr style="border-bottom:1px solid #e2e8f0;"><td style="padding:8px;"><strong>${esc(cleanProductTitle(it.productName))}</strong></td><td style="padding:8px; text-align:center;" class="font-mono">${it.quantity} ${esc(it.unit)}</td><td style="padding:8px; text-align:right;" class="font-mono">৳${it.sellPrice}</td><td style="padding:8px; text-align:right; font-weight:700;" class="font-mono">৳${it.totalAmount}</td></tr>`).join('')}</tbody>
-    </table>
-    <div style="text-align:right; font-size:0.95rem; color:#0f172a;">
-      ${sale.discount > 0 ? `<div>${isBn ? 'ছাড়:' : 'Discount:'} <span class="font-mono">- ${formatTaka(sale.discount)}</span></div>` : ''}
-      <div><strong>${isBn ? 'সর্বমোট প্রদেয়:' : 'Net Payable:'}</strong> <span class="font-mono">${formatTaka(sale.netPayable)}</span></div>
-      <div>${isBn ? 'পরিশোধিত:' : 'Paid:'} <span class="font-mono" style="color:#059669">${formatTaka(sale.paidAmount)}</span></div>
-      ${sale.dueAmount > 0 ? `<div style="color:#e11d48"><strong>${isBn ? 'বাকি:' : 'Due:'}</strong> <span class="font-mono">${formatTaka(sale.dueAmount)}</span></div>` : ''}
+
+      <div class="clean-receipt-meta-grid">
+        <div class="clean-receipt-meta-box meta-chip-date">
+          <span class="clean-receipt-meta-label">তারিখ</span>
+          <span class="clean-receipt-meta-value">${esc(dp.dateBn)}</span>
+        </div>
+        <div class="clean-receipt-meta-box meta-chip-day">
+          <span class="clean-receipt-meta-label">বার</span>
+          <span class="clean-receipt-meta-value">${esc(dp.weekdayBn || '-')}</span>
+        </div>
+        <div class="clean-receipt-meta-box meta-chip-time">
+          <span class="clean-receipt-meta-label">সময়</span>
+          <span class="clean-receipt-meta-value">${esc(dp.timeBn || '-')}</span>
+        </div>
+      </div>
+
+      <div class="clean-receipt-items">
+        <div style="font-size:0.78rem; font-weight:800; color:var(--color-text-subtle);">পণ্যের তালিকা (${esc(toBengaliDigits(items.length))})</div>
+        ${items.map((it) => {
+          const title = cleanProductTitle(it.productName) || String(it.productName || 'পণ্য');
+          const cls = getProductChipClass(title, it.category);
+          const qtyStr = toBengaliDigits(Number(Number(it.quantity || 0).toFixed(2)));
+          const rateStr = formatTaka(Number(it.sellPrice || 0), true);
+          const totalStr = formatTaka(Number(it.totalAmount || 0), true);
+          return `<div class="clean-receipt-item-row ${cls}">
+            <div style="display:flex; align-items:center; gap:9px; min-width:0;">
+              <span class="prod-chip-dot"></span>
+              <div style="min-width:0;">
+                <div style="font-weight:800; font-size:0.95rem;">${esc(title)}</div>
+                <div style="font-size:0.78rem; opacity:0.84; font-weight:700;">${esc(qtyStr)} ${esc(it.unit || 'পিস')} × ${esc(rateStr)}</div>
+              </div>
+            </div>
+            <div class="tabular-nums" style="font-weight:800; font-size:0.98rem; white-space:nowrap;">${esc(totalStr)}</div>
+          </div>`;
+        }).join('')}
+      </div>
+
+      <div class="clean-receipt-totals">
+        ${Number(sale.discount || 0) > 0 ? `<div class="clean-receipt-total-row"><span>ছাড়</span><span class="tabular-nums">- ${esc(formatTaka(sale.discount, true))}</span></div>` : ''}
+        <div class="clean-receipt-total-row grand"><span>মোট টাকা</span><span class="tabular-nums">${esc(formatTaka(sale.netPayable, true))}</span></div>
+        <div class="clean-receipt-total-row divider"><span>পরিশোধিত</span><span class="tabular-nums" style="color:var(--color-primary); font-weight:800;">${esc(formatTaka(sale.paidAmount, true))}</span></div>
+        ${!isPaidFull ? `<div class="clean-receipt-total-row" style="color:var(--color-danger); font-weight:800;"><span>বাকি টাকা</span><span class="tabular-nums">${esc(formatTaka(sale.dueAmount, true))}</span></div>` : ''}
+        <div class="clean-receipt-total-row divider">
+          <span>পেমেন্ট অবস্থা</span>
+          <span class="clean-receipt-status-badge ${isPaidFull ? 'paid' : 'due'}">${isPaidFull ? 'পরিশোধিত' : 'বাকি আছে'}</span>
+        </div>
+      </div>
+
+      ${sale.note ? `<div style="padding:10px 13px; border-radius:10px; background:var(--color-warning-bg); border:1px solid rgba(217,119,6,0.28); font-size:0.86rem; font-weight:700;">${esc(sale.note)}</div>` : ''}
     </div>
   `;
   overlay.classList.add('active');
@@ -4669,10 +4785,59 @@ function ensureStandaloneEnhancements() {
       .profit-eye-btn.sm { width: 22px; height: 22px; border-radius: 6px; }
       .profit-eye-btn:hover { background-color: var(--color-primary-light, #ecfdf5); color: var(--color-primary, #059669); border-color: var(--color-primary-border, #a7f3d0); }
       .profit-eye-btn[aria-pressed="true"] { background-color: var(--color-primary-light, #ecfdf5); color: var(--color-primary, #059669); border-color: transparent; }
+      .sale-date-stack { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; white-space: nowrap; }
+      .sale-date-subrow { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+      .meta-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 8px; font-size: 0.78rem; font-weight: 800; border: 1px solid transparent; white-space: nowrap; }
+      .meta-chip-date { background: #f0f9ff; color: #0c4a6e; border-color: #bae6fd; }
+      .meta-chip-day { background: #f5f3ff; color: #4c1d95; border-color: #ddd6fe; }
+      .meta-chip-time { background: #fffbeb; color: #78350f; border-color: #fde68a; }
+      [data-theme="dark"] .meta-chip-date, html.dark .meta-chip-date { background: rgba(14,165,233,0.16); color: #bae6fd; border-color: rgba(56,189,248,0.35); }
+      [data-theme="dark"] .meta-chip-day, html.dark .meta-chip-day { background: rgba(139,92,246,0.16); color: #ddd6fe; border-color: rgba(167,139,250,0.35); }
+      [data-theme="dark"] .meta-chip-time, html.dark .meta-chip-time { background: rgba(245,158,11,0.16); color: #fde68a; border-color: rgba(251,191,36,0.35); }
+      .sale-product-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 240px; max-width: 520px; }
+      .prod-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 10px; border: 1px solid var(--color-border, #e2e8f0); font-size: 0.8rem; font-weight: 700; line-height: 1.35; }
+      .prod-chip-dot { width: 7px; height: 7px; border-radius: 9999px; flex-shrink: 0; }
+      .prod-chip-name { font-weight: 800; }
+      .prod-chip-qty { opacity: 0.84; font-weight: 700; }
+      .prod-chip-price { font-weight: 800; font-variant-numeric: tabular-nums; }
+      .prod-chip-crate { background: #fffbeb; color: #78350f; border-color: #fde68a; } .prod-chip-crate .prod-chip-dot { background: #f59e0b; }
+      .prod-chip-carton { background: #fff7ed; color: #7c2d12; border-color: #fed7aa; } .prod-chip-carton .prod-chip-dot { background: #f97316; }
+      .prod-chip-belt { background: #f5f3ff; color: #4c1d95; border-color: #ddd6fe; } .prod-chip-belt .prod-chip-dot { background: #8b5cf6; }
+      .prod-chip-paper { background: #f0f9ff; color: #0c4a6e; border-color: #bae6fd; } .prod-chip-paper .prod-chip-dot { background: #0ea5e9; }
+      .prod-chip-sack-water { background: #ecfeff; color: #164e63; border-color: #a5f3fc; } .prod-chip-sack-water .prod-chip-dot { background: #06b6d4; }
+      .prod-chip-sack-net { background: #ecfdf5; color: #064e3b; border-color: #a7f3d0; } .prod-chip-sack-net .prod-chip-dot { background: #10b981; }
+      .prod-chip-sack-blue { background: #eff6ff; color: #1e3a8a; border-color: #bfdbfe; } .prod-chip-sack-blue .prod-chip-dot { background: #3b82f6; }
+      .prod-chip-sack-white { background: #eef2ff; color: #312e81; border-color: #c7d2fe; } .prod-chip-sack-white .prod-chip-dot { background: #6366f1; }
+      .prod-chip-other { background: #f0fdfa; color: #134e4a; border-color: #99f6e4; } .prod-chip-other .prod-chip-dot { background: #14b8a6; }
+      [data-theme="dark"] .prod-chip-crate, html.dark .prod-chip-crate { background: rgba(245,158,11,0.14); color: #fde68a; border-color: rgba(245,158,11,0.35); }
+      [data-theme="dark"] .prod-chip-carton, html.dark .prod-chip-carton { background: rgba(249,115,22,0.14); color: #fed7aa; border-color: rgba(249,115,22,0.35); }
+      [data-theme="dark"] .prod-chip-belt, html.dark .prod-chip-belt { background: rgba(139,92,246,0.14); color: #ddd6fe; border-color: rgba(139,92,246,0.35); }
+      [data-theme="dark"] .prod-chip-paper, html.dark .prod-chip-paper { background: rgba(14,165,233,0.14); color: #bae6fd; border-color: rgba(14,165,233,0.35); }
+      [data-theme="dark"] .prod-chip-sack-water, html.dark .prod-chip-sack-water { background: rgba(6,182,212,0.14); color: #a5f3fc; border-color: rgba(6,182,212,0.35); }
+      [data-theme="dark"] .prod-chip-sack-net, html.dark .prod-chip-sack-net { background: rgba(16,185,129,0.14); color: #a7f3d0; border-color: rgba(16,185,129,0.35); }
+      [data-theme="dark"] .prod-chip-sack-blue, html.dark .prod-chip-sack-blue { background: rgba(59,130,246,0.14); color: #bfdbfe; border-color: rgba(59,130,246,0.35); }
+      [data-theme="dark"] .prod-chip-sack-white, html.dark .prod-chip-sack-white { background: rgba(99,102,241,0.14); color: #c7d2fe; border-color: rgba(99,102,241,0.35); }
+      [data-theme="dark"] .prod-chip-other, html.dark .prod-chip-other { background: rgba(20,184,166,0.14); color: #99f6e4; border-color: rgba(20,184,166,0.35); }
+      .clean-receipt-wrap { display: flex; flex-direction: column; gap: 16px; }
+      .clean-receipt-customer { display: flex; align-items: center; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--color-border, #e2e8f0); }
+      .clean-receipt-meta-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+      .clean-receipt-meta-box { padding: 10px 12px; border-radius: 12px; border: 1px solid transparent; display: flex; flex-direction: column; gap: 2px; }
+      .clean-receipt-meta-label { font-size: 0.72rem; font-weight: 700; opacity: 0.8; }
+      .clean-receipt-meta-value { font-size: 0.9rem; font-weight: 800; }
+      .clean-receipt-items { display: flex; flex-direction: column; gap: 8px; }
+      .clean-receipt-item-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 13px; border-radius: 12px; border: 1px solid var(--color-border, #e2e8f0); }
+      .clean-receipt-totals { background: var(--color-surface-muted, #f8fafc); border: 1px solid var(--color-border, #e2e8f0); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+      .clean-receipt-total-row { display: flex; justify-content: space-between; align-items: center; font-size: 0.92rem; font-weight: 700; }
+      .clean-receipt-total-row.grand { font-size: 1.15rem; font-weight: 800; color: var(--color-text-main, #0f172a); }
+      .clean-receipt-total-row.divider { padding-top: 8px; border-top: 1px solid var(--color-border, #e2e8f0); }
+      .clean-receipt-status-badge { display: inline-flex; align-items: center; padding: 3px 12px; border-radius: 9999px; font-size: 0.8rem; font-weight: 800; border: 1px solid transparent; }
+      .clean-receipt-status-badge.paid { background: #ecfdf5; color: #065f46; border-color: #a7f3d0; }
+      .clean-receipt-status-badge.due { background: #fff1f2; color: #9f1239; border-color: #fecdd3; }
       @media (max-width: 600px) {
         .customer-grid { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; gap: 12px 6px !important; }
         .customer-avatar-ring { width: 58px; height: 58px; }
         .product-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 7px !important; }
+        .clean-receipt-meta-grid { grid-template-columns: 1fr; }
       }
     `;
     document.head.appendChild(styleEl);
