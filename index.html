@@ -102,27 +102,22 @@
     </div>
   </footer>
 
-  <!-- Invoice / Cash Memo Modal -->
-  <div id="invoice-modal-overlay" class="modal-overlay">
-    <div class="modal-card">
+  <!-- Clean Bengali Receipt Modal -->
+  <div id="invoice-modal-overlay" class="modal-overlay" onclick="if (event.target === this) closeInvoiceModal()">
+    <div class="modal-card" style="max-width:560px;">
       <div class="modal-header no-print">
-        <div style="display:flex; align-items:center; gap:8px; font-weight:700; color:var(--color-primary)">
-          <span>✓</span>
-          <span>ক্যাশ মেমো ও বিক্রয় রসিদ</span>
+        <div style="display:flex; align-items:center; gap:8px; font-weight:800; font-size:1.05rem;">
+          <span>বিক্রয় রসিদ</span>
         </div>
         <div style="display:flex; align-items:center; gap:8px;">
           <button class="btn btn-primary btn-sm" onclick="printInvoice()">
-            🖨️ প্রিন্ট করুন
+            🖨️ প্রিন্ট
           </button>
-          <button class="btn-icon" onclick="closeInvoiceModal()">✕</button>
+          <button class="btn-icon" aria-label="বন্ধ করুন" onclick="closeInvoiceModal()">✕</button>
         </div>
       </div>
-      <div class="modal-body" id="printable-cash-memo">
+      <div class="modal-body" id="printable-cash-memo" style="padding:20px;">
         <!-- Rendered by app.js -->
-      </div>
-      <div class="modal-footer no-print">
-        <button class="btn btn-outline" onclick="closeInvoiceModal()">বন্ধ করুন</button>
-        <button class="btn btn-primary" onclick="printInvoice()">রসিদ প্রিন্ট করুন</button>
       </div>
     </div>
   </div>
@@ -265,6 +260,6 @@
   <!-- Supabase JS SDK (CDN) -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <!-- Standalone Script -->
-  <script src="./script.js"></script>
+  <script src="./app.js"></script>
 </body>
 </html>
