@@ -12,6 +12,37 @@
 const SUPABASE_URL = 'https://mbjgvsivtkavpvtqwhsb.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_satWtSpdLxBaJ2FgXY3GJg_co5w-3ZD';
 const SUPABASE_STORAGE_BUCKET = '01';
+const ALL_CUSTOMERS_VALUE = '__ALL__';
+const PURCHASE_UNITS = ['পিস', 'কেজি', 'জোড়া', 'রিম', 'বান্ডিল', 'বস্তা'];
+
+const PURCHASES_TABLE_SETUP_SQL = [
+  'CREATE TABLE IF NOT EXISTS public.purchases (',
+  '  id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,',
+  '  product_id BIGINT,',
+  '  product_name TEXT NOT NULL,',
+  "  category TEXT NOT NULL DEFAULT 'অন্যান্য',",
+  '  purchase_date TEXT NOT NULL,',
+  "  unit TEXT NOT NULL DEFAULT 'পিস',",
+  '  quantity NUMERIC NOT NULL DEFAULT 0 CHECK (quantity > 0),',
+  '  unit_buy_price NUMERIC NOT NULL DEFAULT 0 CHECK (unit_buy_price >= 0),',
+  '  total_buy_price NUMERIC NOT NULL DEFAULT 0 CHECK (total_buy_price >= 0),',
+  "  supplier_name TEXT DEFAULT '',",
+  "  note TEXT DEFAULT '',",
+  '  created_at TIMESTAMPTZ DEFAULT NOW()',
+  ');',
+  'CREATE INDEX IF NOT EXISTS idx_purchases_date ON public.purchases (purchase_date DESC);',
+  'ALTER TABLE public.purchases ENABLE ROW LEVEL SECURITY;',
+  'DROP POLICY IF EXISTS "Purchases public read" ON public.purchases;',
+  'DROP POLICY IF EXISTS "Purchases supervisor insert" ON public.purchases;',
+  'DROP POLICY IF EXISTS "Purchases supervisor update" ON public.purchases;',
+  'DROP POLICY IF EXISTS "Purchases supervisor delete" ON public.purchases;',
+  'CREATE POLICY "Purchases public read" ON public.purchases FOR SELECT TO anon, authenticated USING (true);',
+  'CREATE POLICY "Purchases supervisor insert" ON public.purchases FOR INSERT TO authenticated WITH CHECK (public.is_supervisor());',
+  'CREATE POLICY "Purchases supervisor update" ON public.purchases FOR UPDATE TO authenticated USING (public.is_supervisor()) WITH CHECK (public.is_supervisor());',
+  'CREATE POLICY "Purchases supervisor delete" ON public.purchases FOR DELETE TO authenticated USING (public.is_supervisor());',
+  "NOTIFY pgrst, 'reload schema';",
+].join('\n');
+
 const STORAGE_RLS_FIX_SQL = [
   "CREATE TABLE IF NOT EXISTS public.supervisors (email TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'supervisor', created_at TIMESTAMPTZ DEFAULT NOW());",
   "ALTER TABLE public.supervisors ENABLE ROW LEVEL SECURITY;",
@@ -35,7 +66,7 @@ const STORAGE_RLS_FIX_SQL = [
   'DROP POLICY IF EXISTS "Bucket 01 read" ON storage.buckets;',
   `CREATE POLICY "Bucket 01 read" ON storage.buckets FOR SELECT TO anon, authenticated USING (id = '01');`,
   'ALTER TABLE public.products ADD COLUMN IF NOT EXISTS "Image" TEXT;',
-  "NOTIFY pgrst, 'reload schema';",
+  PURCHASES_TABLE_SETUP_SQL,
 ].join('\n');
 
 function normalizeImageUrl(val) {
@@ -394,6 +425,7 @@ window.handleSupervisorLogout = async function() {
 const STORAGE_KEYS = {
   PRODUCTS: 'standalone_agri_products',
   SALES: 'standalone_agri_sales',
+  PURCHASES: 'standalone_agri_purchases',
   CUSTOMERS: 'standalone_agri_customers',
   LANG: 'standalone_agri_lang',
   THEME: 'standalone_agri_theme',
@@ -797,6 +829,23 @@ function loadSavedTheme() {
 const state = {
   products: [],
   sales: [],
+  purchases: [],
+  purchasesTableMissing: false,
+  purchasesSyncError: '',
+  purchasePeriodFilter: 'month',
+  purchaseMonth: getLocalMonthKey(),
+  purchaseSearchTerm: '',
+  purchaseFormProductId: '',
+  purchaseFormName: '',
+  purchaseFormCategory: 'অন্যান্য',
+  purchaseFormDate: getLocalDateKey(),
+  purchaseFormUnit: 'পিস',
+  purchaseFormQty: '',
+  purchaseFormUnitPrice: '',
+  purchaseFormSupplier: '',
+  purchaseFormNote: '',
+  purchaseFormAddToStock: false,
+  isSavingPurchase: false,
   customers: JSON.parse(JSON.stringify(INITIAL_REGULAR_CUSTOMERS)),
   currentTab: 'dashboard',
   lang: 'bn',
@@ -827,7 +876,8 @@ const state = {
   analyticsMode: 'daily',
   analyticsDailyDate: getLocalDateKey(),
   analyticsMonth: getLocalMonthKey(),
-  analyticsCustomerName: INITIAL_REGULAR_CUSTOMERS[0].name,
+  analyticsPeriodCustomer: ALL_CUSTOMERS_VALUE,
+  analyticsCustomerName: ALL_CUSTOMERS_VALUE,
   analyticsCustRange: '30d',
   analyticsCustDate: getLocalDateKey(),
   editingProductId: null,
@@ -1329,10 +1379,12 @@ window.loadState = async function() {
   state.customers = cachedCustomers;
   const fallbackProducts = (loadJsonStorage(STORAGE_KEYS.PRODUCTS, []) || []).map(normalizeProduct);
   const fallbackSales = (loadJsonStorage(STORAGE_KEYS.SALES, []) || []).map(normalizeSale);
+  const fallbackPurchases = dedupePurchasesById((loadJsonStorage(STORAGE_KEYS.PURCHASES, []) || []).map(normalizePurchase));
 
   if (!supabaseClient) {
     state.products = fallbackProducts.length > 0 ? fallbackProducts : JSON.parse(JSON.stringify(INITIAL_PRODUCTS));
     state.sales = fallbackSales;
+    state.purchases = fallbackPurchases;
     state.syncMode = 'local';
     state.syncMessage = 'Supabase SDK লোড হয়নি, লোকাল স্টোরেজে চলছে';
     state.isLoading = false;
@@ -1341,11 +1393,24 @@ window.loadState = async function() {
   }
 
   try {
-    const [prodRes, salesRes, custRes] = await Promise.all([
+    const [prodRes, salesRes, custRes, purRes] = await Promise.all([
       supabaseClient.from('products').select('*').order('id', { ascending: true }),
       supabaseClient.from('sales').select('*').order('date', { ascending: false }),
       supabaseClient.from('customers').select('*'),
+      fetchPurchasesFromSupabase(),
     ]);
+
+    if (purRes && purRes.ok) {
+      const localOnly = fallbackPurchases.filter((p) => String(p.id).startsWith('local_pur_'));
+      state.purchases = dedupePurchasesById([...(purRes.purchases || []), ...localOnly]);
+      state.purchasesTableMissing = false;
+      state.purchasesSyncError = '';
+      saveJsonStorage(STORAGE_KEYS.PURCHASES, state.purchases);
+    } else if (purRes) {
+      state.purchases = fallbackPurchases;
+      state.purchasesTableMissing = Boolean(purRes.missingTable);
+      state.purchasesSyncError = purRes.error || '';
+    }
 
     if (!custRes.error && Array.isArray(custRes.data) && custRes.data.length > 0) {
       state.customers = mergeFetchedCustomersWithVisuals(custRes.data, cachedCustomers);
@@ -1434,6 +1499,7 @@ window.loadState = async function() {
   } catch (err) {
     state.products = fallbackProducts.length > 0 ? fallbackProducts : JSON.parse(JSON.stringify(INITIAL_PRODUCTS));
     state.sales = fallbackSales;
+    state.purchases = fallbackPurchases;
     syncCustomerImagesFromSales();
     state.syncMode = 'local';
     state.syncMessage = err && err.message ? err.message : 'Network error';
@@ -2262,6 +2328,7 @@ window.render = function() {
   }
   if (state.currentTab === 'dashboard') renderDashboard(main);
   else if (state.currentTab === 'products') renderProducts(main);
+  else if (state.currentTab === 'purchases') renderPurchases(main);
   else if (state.currentTab === 'history') renderHistory(main);
   else if (state.currentTab === 'restock') renderRestock(main);
   else if (state.currentTab === 'analytics') renderAnalytics(main);
@@ -3365,26 +3432,537 @@ window.submitRestock = async function(prodId) {
   render();
 };
 
+// ----------------- 4.5 PURCHASE LEDGER & SUMMARY (ক্রয় খতিয়ান) -----------------
+function isMissingPurchasesTableError(err) {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String((err.message || '') + ' ' + (err.details || '')).toLowerCase();
+  if (code === '42P01' || code === 'PGRST205') return true;
+  return msg.includes('purchases') && (msg.includes('does not exist') || msg.includes('schema cache') || msg.includes('not found'));
+}
+
+function normalizePurchase(row) {
+  const r = row || {};
+  const qty = Math.max(0, toSafeNumber(r.quantity != null ? r.quantity : r.qty, 0));
+  const unitPrice = Math.max(0, toSafeNumber(r.unit_buy_price != null ? r.unit_buy_price : r.unitBuyPrice, 0));
+  const rawTotal = toSafeNumber(r.total_buy_price != null ? r.total_buy_price : r.totalBuyPrice, 0);
+  const totalPrice = rawTotal > 0 ? rawTotal : Number((qty * unitPrice).toFixed(2));
+  const rawDate = String(r.purchase_date || r.purchaseDate || r.date || getLocalDateKey()).trim();
+  const cleanDate = /^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : extractSaleDateKey(rawDate);
+  const prodIdRaw = r.product_id != null ? r.product_id : r.productId;
+  const prodIdNum = prodIdRaw != null && prodIdRaw !== '' ? toSafeIntId(prodIdRaw, 0) : 0;
+
+  return {
+    id: String(r.id || `pur_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
+    productId: prodIdNum > 0 ? prodIdNum : null,
+    productName: String(r.product_name || r.productName || r.name || 'পণ্য').trim() || 'পণ্য',
+    category: String(r.category || 'অন্যান্য').trim() || 'অন্যান্য',
+    purchaseDate: cleanDate || getLocalDateKey(),
+    unit: String(r.unit || 'পিস').trim() || 'পিস',
+    quantity: qty,
+    unitBuyPrice: unitPrice,
+    totalBuyPrice: totalPrice,
+    supplierName: String(r.supplier_name || r.supplierName || r.supplier || '').trim(),
+    note: String(r.note || '').trim(),
+    createdAt: r.created_at || r.createdAt || '',
+  };
+}
+
+function dedupePurchasesById(list) {
+  const seen = new Set();
+  const out = [];
+  (list || []).forEach((item) => {
+    if (!item || !item.id || seen.has(item.id)) return;
+    seen.add(item.id);
+    out.push(item);
+  });
+  return out.sort((a, b) => {
+    const dCmp = String(b.purchaseDate || '').localeCompare(String(a.purchaseDate || ''));
+    if (dCmp !== 0) return dCmp;
+    return String(b.createdAt || b.id).localeCompare(String(a.createdAt || a.id));
+  });
+}
+
+async function fetchPurchasesFromSupabase() {
+  if (!supabaseClient) return { ok: false, missingTable: false, error: 'Supabase SDK not loaded', purchases: [] };
+  try {
+    const { data, error } = await supabaseClient
+      .from('purchases')
+      .select('*')
+      .order('purchase_date', { ascending: false })
+      .order('created_at', { ascending: false });
+    if (error) {
+      return {
+        ok: false,
+        missingTable: isMissingPurchasesTableError(error),
+        error: error.message || 'Could not fetch purchases',
+        purchases: [],
+      };
+    }
+    return {
+      ok: true,
+      missingTable: false,
+      purchases: dedupePurchasesById((data || []).map(normalizePurchase)),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      missingTable: isMissingPurchasesTableError(err),
+      error: (err && err.message) || 'Network error',
+      purchases: [],
+    };
+  }
+}
+
+async function insertPurchaseToDb(input) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return { ok: false, missingTable: false, error: authCheck.error };
+
+  const cleanName = String(input.productName || '').trim();
+  const safeQty = Math.max(0, toSafeNumber(input.quantity, 0));
+  const safeUnitPrice = Math.max(0, toSafeNumber(input.unitBuyPrice, 0));
+  if (!cleanName) return { ok: false, error: 'পণ্যের নাম লিখুন।' };
+  if (safeQty <= 0) return { ok: false, error: 'পরিমাণ ০ এর বেশি হতে হবে।' };
+  const safeTotal = Number((safeQty * safeUnitPrice).toFixed(2));
+  const cleanDate = /^\d{4}-\d{2}-\d{2}/.test(String(input.purchaseDate || '')) ? String(input.purchaseDate).slice(0, 10) : getLocalDateKey();
+  const safeProdId = input.productId != null && Number(input.productId) > 0 ? toSafeIntId(input.productId, 0) : null;
+
+  const payload = {
+    product_id: safeProdId && safeProdId > 0 ? safeProdId : null,
+    product_name: cleanName,
+    category: String(input.category || 'অন্যান্য').trim() || 'অন্যান্য',
+    purchase_date: cleanDate,
+    unit: String(input.unit || 'পিস').trim() || 'পিস',
+    quantity: safeQty,
+    unit_buy_price: safeUnitPrice,
+    total_buy_price: safeTotal,
+    supplier_name: String(input.supplierName || '').trim(),
+    note: String(input.note || '').trim(),
+  };
+
+  if (!supabaseClient) {
+    return { ok: false, missingTable: false, error: 'Supabase SDK লোড হয়নি।' };
+  }
+
+  try {
+    const { data, error } = await supabaseClient.from('purchases').insert([payload]).select();
+    if (error) {
+      return {
+        ok: false,
+        missingTable: isMissingPurchasesTableError(error),
+        error: error.message || 'Purchase insert failed',
+      };
+    }
+    const row = Array.isArray(data) && data.length > 0 ? data[0] : Object.assign({ id: `pur_${Date.now()}` }, payload);
+    return { ok: true, missingTable: false, purchase: normalizePurchase(row) };
+  } catch (err) {
+    return {
+      ok: false,
+      missingTable: isMissingPurchasesTableError(err),
+      error: (err && err.message) || 'Network error',
+    };
+  }
+}
+
+async function deletePurchaseFromDb(id) {
+  const authCheck = await verifyActiveSupervisorSession();
+  if (!authCheck.ok) return { ok: false, error: authCheck.error };
+  if (!supabaseClient) return { ok: false, error: 'Supabase SDK লোড হয়নি।' };
+  try {
+    const { error } = await supabaseClient.from('purchases').delete().eq('id', String(id));
+    if (error) {
+      return { ok: false, missingTable: isMissingPurchasesTableError(error), error: error.message || 'Delete failed' };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, missingTable: isMissingPurchasesTableError(err), error: (err && err.message) || 'Network error' };
+  }
+}
+
+function summarizePurchases(list) {
+  let totalSpent = 0;
+  const prodMap = {};
+  const unitMap = {};
+  (list || []).forEach((p) => {
+    totalSpent += Number(p.totalBuyPrice || 0);
+    const title = cleanProductTitle(p.productName);
+    const key = `${title.toLowerCase()}__${p.unit}`;
+    if (!prodMap[key]) prodMap[key] = { name: title, unit: p.unit, qty: 0, totalSpent: 0, count: 0 };
+    prodMap[key].qty += Number(p.quantity || 0);
+    prodMap[key].totalSpent += Number(p.totalBuyPrice || 0);
+    prodMap[key].count += 1;
+    unitMap[p.unit] = (unitMap[p.unit] || 0) + Number(p.quantity || 0);
+  });
+  return {
+    count: (list || []).length,
+    totalSpent,
+    productBreakdown: Object.values(prodMap).sort((a, b) => b.totalSpent - a.totalSpent),
+    unitBreakdown: Object.keys(unitMap).map((unit) => ({ unit, qty: unitMap[unit] })),
+  };
+}
+
+function getFilteredPurchases() {
+  const q = String(state.purchaseSearchTerm || '').trim().toLowerCase();
+  return (state.purchases || []).filter((p) => {
+    if (state.purchasePeriodFilter === 'week' && !isDateWithinLastDays(p.purchaseDate, 7)) return false;
+    if (state.purchasePeriodFilter === 'month' && String(p.purchaseDate || '').slice(0, 7) !== state.purchaseMonth) return false;
+    if (q) {
+      const hay = `${p.productName} ${p.supplierName} ${p.category} ${p.note} ${p.purchaseDate}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderPurchasesRowsHtml(list, isBn) {
+  const canEdit = isSupervisorUser();
+  if (list.length === 0) {
+    return `<div style="padding:36px 16px; text-align:center; color:var(--color-text-muted);">${isBn ? 'নির্বাচিত সময়ে কোনো ক্রয়ের হিসাব পাওয়া যায়নি।' : 'No purchase entries found for this filter.'}</div>`;
+  }
+  return `<table class="data-table"><thead><tr>
+    <th>${isBn ? 'তারিখ' : 'Date'}</th>
+    <th>${isBn ? 'পণ্যের নাম' : 'Product'}</th>
+    <th class="text-right">${isBn ? 'পরিমাণ' : 'Qty'}</th>
+    <th class="text-right">${isBn ? 'একক ক্রয়দর' : 'Unit Cost'}</th>
+    <th class="text-right">${isBn ? 'মোট ক্রয়মূল্য' : 'Total Cost'}</th>
+    <th>${isBn ? 'সরবরাহকারী / নোট' : 'Supplier / Note'}</th>
+    ${canEdit ? `<th class="text-right">${isBn ? 'মুছুন' : 'Delete'}</th>` : ''}
+  </tr></thead><tbody>${list.map((p) => `
+    <tr>
+      <td class="font-mono nowrap-cell" style="font-weight:700;">${esc(p.purchaseDate)}</td>
+      <td><div class="product-name-flex">${renderProductThumbHtml(null, 'thumb-xs', p.productName)}<div><strong>${esc(cleanProductTitle(p.productName))}</strong><div style="font-size:0.78rem; color:var(--color-text-subtle);">${esc(p.category)}</div></div></div></td>
+      <td class="text-right font-mono nowrap-cell" style="font-weight:800; color:var(--color-primary);">${Number(Number(p.quantity || 0).toFixed(2))} ${esc(p.unit)}</td>
+      <td class="text-right font-mono nowrap-cell">${formatTaka(p.unitBuyPrice)}</td>
+      <td class="text-right font-mono nowrap-cell" style="font-weight:800;">${formatTaka(p.totalBuyPrice)}</td>
+      <td style="font-size:0.86rem; color:var(--color-text-muted);">${p.supplierName ? `<strong>${esc(p.supplierName)}</strong>` : ''}${p.note ? `<div style="font-size:0.8rem;">${esc(p.note)}</div>` : (!p.supplierName ? '—' : '')}</td>
+      ${canEdit ? `<td class="text-right"><button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger);" onclick="deletePurchaseEntry('${esc(p.id)}')" title="${isBn ? 'মুছে ফেলুন' : 'Delete'}">🗑️</button></td>` : ''}
+    </tr>`).join('')}</tbody></table>`;
+}
+
+function renderPurchases(container) {
+  const isBn = state.lang === 'bn';
+  const canEdit = isSupervisorUser();
+  const weeklyList = (state.purchases || []).filter((p) => isDateWithinLastDays(p.purchaseDate, 7));
+  const monthlyList = (state.purchases || []).filter((p) => String(p.purchaseDate || '').slice(0, 7) === state.purchaseMonth);
+  const ws = summarizePurchases(weeklyList);
+  const ms = summarizePurchases(monthlyList);
+  const filtered = getFilteredPurchases();
+  const previewQty = Math.max(0, toSafeNumber(state.purchaseFormQty, 0));
+  const previewPrice = Math.max(0, toSafeNumber(state.purchaseFormUnitPrice, 0));
+  const previewTotal = previewQty * previewPrice;
+
+  const missingBanner = state.purchasesTableMissing ? `
+    <div class="sync-banner" style="flex-direction:column; align-items:stretch;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <div>
+          <strong>⚠️ ${isBn ? 'Supabase-এ purchases টেবিলটি এখনও তৈরি হয়নি' : 'Supabase purchases table missing'}</strong>
+          <div style="font-size:0.84rem; color:var(--color-text-muted); margin-top:2px;">${isBn ? 'আপাতত ক্রয় খতিয়ানের তথ্য এই ব্রাউজারে (localStorage) সংরক্ষিত হচ্ছে। স্থায়ী ক্লাউড সিঙ্কের জন্য SQL Editor-এ নিচের স্ক্রিপ্টটি রান করুন।' : 'Entries are saved locally until public.purchases is created in Supabase.'}</div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" onclick="copyPurchasesSetupSql()">📋 ${isBn ? 'SQL কপি করুন' : 'Copy SQL'}</button>
+      </div>
+    </div>` : '';
+
+  const formHtml = canEdit ? `
+    <div class="panel" style="margin-bottom:22px;">
+      <div class="panel-header panel-header-indigo" style="color:#fff;">
+        <span class="panel-title">🧾 ${isBn ? 'নতুন ক্রয় এন্ট্রি যুক্ত করুন' : 'Add New Purchase Entry'}</span>
+        <span style="font-size:0.85rem; opacity:0.9;">${isBn ? 'মোট ক্রয়মূল্য স্বয়ংক্রিয়ভাবে হিসাব হবে' : 'Total auto-calculated'}</span>
+      </div>
+      <form class="panel-body" onsubmit="handlePurchaseSubmit(event)">
+        <div class="grid-3 form-group">
+          <div>
+            <label class="form-label">${isBn ? 'তালিকা থেকে পণ্য বাছাই (ঐচ্ছিক)' : 'Pick from Catalog (optional)'}</label>
+            <select class="form-control" onchange="handlePurchaseCatalogSelect(this.value)">
+              <option value="">${isBn ? '— কাস্টম / নতুন পণ্য —' : '— Custom Product —'}</option>
+              ${state.products.map((p) => `<option value="${esc(p.id)}" ${String(state.purchaseFormProductId) === String(p.id) ? 'selected' : ''}>${esc(cleanProductTitle(p.name))} (${esc(p.unit)})</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="form-label">${isBn ? 'পণ্যের নাম / আইটেম *' : 'Product Name *'}</label>
+            <input type="text" class="form-control" required placeholder="${isBn ? 'যেমন: ক্যারেট - ১নং, রিম কাগজ' : 'e.g. Crate - #1'}" value="${esc(state.purchaseFormName)}" oninput="state.purchaseFormName=this.value" />
+          </div>
+          <div>
+            <label class="form-label">${isBn ? 'ক্রয়ের তারিখ *' : 'Purchase Date *'}</label>
+            <input type="date" class="form-control font-mono" required value="${esc(state.purchaseFormDate)}" onchange="state.purchaseFormDate=this.value" />
+          </div>
+        </div>
+        <div class="grid-3 form-group">
+          <div>
+            <label class="form-label">${isBn ? 'একক (Unit) *' : 'Unit *'}</label>
+            <select class="form-control" onchange="state.purchaseFormUnit=this.value">
+              ${PURCHASE_UNITS.map((u) => `<option value="${esc(u)}" ${state.purchaseFormUnit === u ? 'selected' : ''}>${esc(u)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="form-label">${isBn ? 'পরিমাণ *' : 'Quantity *'}</label>
+            <input type="number" step="any" min="0.01" class="form-control font-mono" required placeholder="0" value="${esc(state.purchaseFormQty)}" oninput="state.purchaseFormQty=this.value; updatePurchaseTotalPreview();" />
+          </div>
+          <div>
+            <label class="form-label">${isBn ? 'একক ক্রয়দর (৳) *' : 'Unit Buy Price (৳) *'}</label>
+            <input type="number" step="any" min="0" class="form-control font-mono" required placeholder="0" value="${esc(state.purchaseFormUnitPrice)}" oninput="state.purchaseFormUnitPrice=this.value; updatePurchaseTotalPreview();" />
+          </div>
+        </div>
+        <div class="grid-3 form-group">
+          <div>
+            <label class="form-label">${isBn ? 'সরবরাহকারী / মহাজন (ঐচ্ছিক)' : 'Supplier (optional)'}</label>
+            <input type="text" class="form-control" placeholder="${isBn ? 'যেমন: করিম এন্টারপ্রাইজ' : 'Supplier name'}" value="${esc(state.purchaseFormSupplier)}" oninput="state.purchaseFormSupplier=this.value" />
+          </div>
+          <div>
+            <label class="form-label">${isBn ? 'মন্তব্য / নোট (ঐচ্ছিক)' : 'Note (optional)'}</label>
+            <input type="text" class="form-control" placeholder="${isBn ? 'চালান বা অতিরিক্ত তথ্য' : 'Invoice/note'}" value="${esc(state.purchaseFormNote)}" oninput="state.purchaseFormNote=this.value" />
+          </div>
+          <div>
+            <label class="form-label">${isBn ? 'মোট ক্রয়মূল্য (স্বয়ংক্রিয়)' : 'Total Buy Price (Auto)'}</label>
+            <div id="purchase-total-preview" class="form-control font-mono" style="background:var(--color-primary-light); border-color:var(--color-primary-border); color:var(--color-primary); font-weight:800; font-size:1.1rem;">${formatTaka(previewTotal)}</div>
+          </div>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+          <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:0.9rem; color:var(--color-text-muted);">
+            <input type="checkbox" ${state.purchaseFormAddToStock ? 'checked' : ''} ${state.purchaseFormProductId ? '' : 'disabled'} onchange="state.purchaseFormAddToStock=this.checked" />
+            <span>${isBn ? 'এই পরিমাণটি পণ্যের মূল স্টকেও যোগ করুন (তালিকা থেকে পণ্য বাছলে সক্রিয় হবে)' : 'Also add this quantity to product stock'}</span>
+          </label>
+          <button type="submit" class="btn btn-primary" ${state.isSavingPurchase ? 'disabled' : ''}>${state.isSavingPurchase ? (isBn ? '⏳ সংরক্ষণ হচ্ছে...' : 'Saving...') : (isBn ? '✓ ক্রয় সংরক্ষণ করুন' : '✓ Save Purchase')}</button>
+        </div>
+      </form>
+    </div>` : `
+    <div class="sync-banner" style="background:var(--color-info-bg); border-color:rgba(37,99,235,0.28);">
+      <span>🔒 ${isBn ? 'রিড-অনলি মোড: নতুন ক্রয় এন্ট্রি যোগ বা মুছে ফেলতে সুপারভাইজার লগইন করুন।' : 'Read-Only Mode: Sign in as supervisor to add or delete purchases.'}</span>
+      <button type="button" class="btn btn-primary btn-sm" onclick="openSupervisorLoginModal()">${isBn ? 'লগইন করুন' : 'Sign In'}</button>
+    </div>`;
+
+  const renderSummaryTable = (s, titleText, emptyText) => `
+    <div class="panel">
+      <div class="panel-header">
+        <span class="panel-title">${titleText}</span>
+        <span class="font-mono" style="font-weight:800; color:var(--color-primary);">${formatTaka(s.totalSpent)}</span>
+      </div>
+      <div class="panel-body">
+        ${s.unitBreakdown.length > 0 ? `<div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px;">${s.unitBreakdown.map((u) => `<span class="status-pill status-in-stock font-mono">${Number(u.qty.toFixed(2))} ${esc(u.unit)}</span>`).join('')}</div>` : ''}
+        ${s.productBreakdown.length === 0 ? `<p style="color:var(--color-text-muted);">${emptyText}</p>` : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'পণ্য' : 'Product'}</th><th class="text-right">${isBn ? 'মোট পরিমাণ' : 'Qty'}</th><th class="text-right">${isBn ? 'মোট খরচ' : 'Spent'}</th></tr></thead><tbody>${s.productBreakdown.map((it) => `<tr><td><strong>${esc(it.name)}</strong></td><td class="text-right font-mono" style="font-weight:800; color:var(--color-primary);">${Number(it.qty.toFixed(2))} ${esc(it.unit)}</td><td class="text-right font-mono" style="font-weight:800;">${formatTaka(it.totalSpent)}</td></tr>`).join('')}</tbody></table></div>`}
+      </div>
+    </div>`;
+
+  container.innerHTML = `
+    ${renderSyncNoticeBanner()}
+    ${missingBanner}
+    <div class="kpi-grid">
+      <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'এই সপ্তাহে (গত ৭ দিন)' : 'This Week (7d)'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ws.totalSpent)}</div><div class="kpi-subtext">${ws.count} ${isBn ? 'টি ক্রয় এন্ট্রি' : 'entries'}</div></div>
+      <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'এই মাসে (' + state.purchaseMonth + ')' : 'This Month'}</span></div><div class="kpi-value tabular-nums" style="color:#6366f1;">${formatTaka(ms.totalSpent)}</div><div class="kpi-subtext">${ms.count} ${isBn ? 'টি ক্রয় এন্ট্রি' : 'entries'}</div></div>
+      <div class="kpi-card kpi-teal"><div class="kpi-header"><span>${isBn ? 'মোট সংরক্ষিত ক্রয় এন্ট্রি' : 'Total Entries'}</span></div><div class="kpi-value tabular-nums">${state.purchases.length}</div><div class="kpi-subtext">${state.purchasesTableMissing ? (isBn ? 'লোকাল স্টোরেজ মোড' : 'Local storage') : (isBn ? 'Supabase সিঙ্কড' : 'Supabase synced')}</div></div>
+    </div>
+
+    ${formHtml}
+
+    <div class="grid-2" style="margin-bottom:22px;">
+      ${renderSummaryTable(ws, isBn ? '📅 এই সপ্তাহে (গত ৭ দিন) পণ্যভিত্তিক ক্রয়' : '📅 Weekly Product Summary', isBn ? 'গত ৭ দিনে কোনো পণ্য ক্রয়ের হিসাব নেই।' : 'No purchases in last 7 days.')}
+      ${renderSummaryTable(ms, isBn ? `🗓️ এই মাসে (${esc(state.purchaseMonth)}) পণ্যভিত্তিক ক্রয়` : `🗓️ Monthly Summary (${esc(state.purchaseMonth)})`, isBn ? 'এই মাসে কোনো পণ্য ক্রয়ের হিসাব নেই।' : 'No purchases this month.')}
+    </div>
+
+    <div class="panel">
+      <div class="panel-header" style="flex-wrap:wrap; gap:10px;">
+        <span class="panel-title">📋 ${isBn ? 'ক্রয় খতিয়ান ও ইতিহাস' : 'Purchase History'} (${filtered.length})</span>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+          <button type="button" class="chip ${state.purchasePeriodFilter === 'week' ? 'active' : ''}" onclick="state.purchasePeriodFilter='week'; render()">${isBn ? 'এই সপ্তাহে' : '7 Days'}</button>
+          <button type="button" class="chip ${state.purchasePeriodFilter === 'month' ? 'active' : ''}" onclick="state.purchasePeriodFilter='month'; render()">${isBn ? 'এই মাসে' : 'Month'}</button>
+          <button type="button" class="chip ${state.purchasePeriodFilter === 'all' ? 'active' : ''}" onclick="state.purchasePeriodFilter='all'; render()">${isBn ? 'সব সময়' : 'All'}</button>
+          <input type="month" class="form-control font-mono" style="width:auto;" value="${esc(state.purchaseMonth)}" onchange="state.purchaseMonth=this.value; render()" />
+          <input type="search" class="form-control" style="width:190px;" placeholder="${isBn ? 'পণ্য বা মহাজন খুঁজুন...' : 'Search...'}" value="${esc(state.purchaseSearchTerm)}" oninput="state.purchaseSearchTerm=this.value; renderPurchasesTableOnly();" />
+          <button type="button" class="btn btn-outline btn-sm" onclick="exportPurchasesCSV()">⬇️ CSV</button>
+        </div>
+      </div>
+      <div id="purchases-table-container" class="table-responsive">
+        ${renderPurchasesRowsHtml(filtered, isBn)}
+      </div>
+    </div>
+  `;
+}
+
+window.updatePurchaseTotalPreview = function() {
+  const el = document.getElementById('purchase-total-preview');
+  if (!el) return;
+  const total = Math.max(0, toSafeNumber(state.purchaseFormQty, 0)) * Math.max(0, toSafeNumber(state.purchaseFormUnitPrice, 0));
+  el.textContent = formatTaka(total);
+};
+
+window.renderPurchasesTableOnly = function() {
+  const el = document.getElementById('purchases-table-container');
+  if (!el) return;
+  el.innerHTML = renderPurchasesRowsHtml(getFilteredPurchases(), state.lang === 'bn');
+};
+
+window.handlePurchaseCatalogSelect = function(prodId) {
+  state.purchaseFormProductId = prodId || '';
+  if (!prodId) {
+    state.purchaseFormAddToStock = false;
+    render();
+    return;
+  }
+  const prod = state.products.find((p) => String(p.id) === String(prodId));
+  if (prod) {
+    state.purchaseFormName = cleanProductTitle(prod.name);
+    state.purchaseFormCategory = prod.category || 'অন্যান্য';
+    state.purchaseFormUnit = PURCHASE_UNITS.includes(prod.unit) ? prod.unit : 'পিস';
+    if (Number(prod.buy_price) > 0) state.purchaseFormUnitPrice = String(prod.buy_price);
+  }
+  render();
+};
+
+window.handlePurchaseSubmit = async function(ev) {
+  if (ev) ev.preventDefault();
+  if (!(await requireSupervisorAccess())) return;
+  if (state.isSavingPurchase) return;
+
+  const qty = Math.max(0, toSafeNumber(state.purchaseFormQty, 0));
+  const unitPrice = Math.max(0, toSafeNumber(state.purchaseFormUnitPrice, 0));
+  const name = String(state.purchaseFormName || '').trim();
+  if (!name || qty <= 0) {
+    showToast(state.lang === 'bn' ? 'সঠিক পণ্যের নাম এবং পরিমাণ দিন।' : 'Enter a valid product name and quantity.', 'error');
+    return;
+  }
+
+  state.isSavingPurchase = true;
+  render();
+
+  const payload = {
+    productId: state.purchaseFormProductId ? toSafeIntId(state.purchaseFormProductId, 0) : null,
+    productName: name,
+    category: state.purchaseFormCategory || 'অন্যান্য',
+    purchaseDate: state.purchaseFormDate || getLocalDateKey(),
+    unit: state.purchaseFormUnit || 'পিস',
+    quantity: qty,
+    unitBuyPrice: unitPrice,
+    totalBuyPrice: Number((qty * unitPrice).toFixed(2)),
+    supplierName: state.purchaseFormSupplier || '',
+    note: state.purchaseFormNote || '',
+  };
+
+  let savedPurchase = null;
+  if (supabaseClient) {
+    const res = await insertPurchaseToDb(payload);
+    if (res.ok && res.purchase) {
+      savedPurchase = res.purchase;
+      state.purchasesTableMissing = false;
+      state.purchasesSyncError = '';
+      showToast(state.lang === 'bn' ? 'ক্রয় হিসাব Supabase-এ সংরক্ষিত হয়েছে!' : 'Purchase saved to Supabase!', 'success');
+    } else if (res.missingTable) {
+      state.purchasesTableMissing = true;
+      state.purchasesSyncError = res.error || '';
+      savedPurchase = normalizePurchase(Object.assign({ id: `local_pur_${Date.now()}`, created_at: new Date().toISOString() }, payload));
+      showToast(state.lang === 'bn' ? 'লোকালি সেভ হয়েছে (SQL রান করলে ক্লাউডে সিঙ্ক হবে)।' : 'Saved locally (run SQL to sync).', 'info');
+    } else {
+      state.isSavingPurchase = false;
+      showToast(res.error || 'ক্রয় সেভ করতে সমস্যা হয়েছে।', 'error');
+      render();
+      return;
+    }
+  } else {
+    savedPurchase = normalizePurchase(Object.assign({ id: `local_pur_${Date.now()}`, created_at: new Date().toISOString() }, payload));
+    showToast(state.lang === 'bn' ? 'ক্রয় লোকাল স্টোরেজে সংরক্ষিত হয়েছে।' : 'Purchase saved locally.', 'info');
+  }
+
+  state.purchases = dedupePurchasesById([savedPurchase, ...(state.purchases || [])]);
+  saveJsonStorage(STORAGE_KEYS.PURCHASES, state.purchases);
+
+  if (state.purchaseFormAddToStock && payload.productId) {
+    const prod = state.products.find((p) => Number(p.id) === Number(payload.productId));
+    if (prod) {
+      const nextStock = Number((Number(prod.stock || 0) + qty).toFixed(2));
+      prod.stock = nextStock;
+      await updateProductStockInDb(prod.id, nextStock);
+      showToast(state.lang === 'bn' ? `${cleanProductTitle(prod.name)} এর স্টক +${qty} ${payload.unit} বাড়ানো হয়েছে।` : 'Stock updated.', 'success');
+    }
+  }
+
+  state.purchaseFormProductId = '';
+  state.purchaseFormName = '';
+  state.purchaseFormQty = '';
+  state.purchaseFormUnitPrice = '';
+  state.purchaseFormSupplier = '';
+  state.purchaseFormNote = '';
+  state.purchaseFormAddToStock = false;
+  state.isSavingPurchase = false;
+  render();
+};
+
+window.deletePurchaseEntry = async function(id) {
+  if (!(await requireSupervisorAccess())) return;
+  if (!window.confirm(state.lang === 'bn' ? 'আপনি কি নিশ্চিত যে এই ক্রয় এন্ট্রিটি মুছে ফেলবেন?' : 'Delete this purchase entry?')) return;
+  const target = (state.purchases || []).find((p) => p.id === String(id));
+  if (!target) return;
+  if (!String(id).startsWith('local_pur_') && supabaseClient) {
+    const res = await deletePurchaseFromDb(id);
+    if (!res.ok && !res.missingTable) {
+      showToast(res.error || 'মুছতে সমস্যা হয়েছে।', 'error');
+      return;
+    }
+  }
+  state.purchases = (state.purchases || []).filter((p) => p.id !== String(id));
+  saveJsonStorage(STORAGE_KEYS.PURCHASES, state.purchases);
+  showToast(state.lang === 'bn' ? 'ক্রয় এন্ট্রি মুছে ফেলা হয়েছে।' : 'Purchase deleted.', 'info');
+  render();
+};
+
+window.copyPurchasesSetupSql = function() {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(PURCHASES_TABLE_SETUP_SQL).then(() => {
+      showToast(state.lang === 'bn' ? 'purchases টেবিলের SQL কপি হয়েছে!' : 'Purchases SQL copied!', 'success');
+    }).catch(() => {
+      showToast('SQL কপি করা যায়নি।', 'error');
+    });
+  }
+};
+
+window.exportPurchasesCSV = function() {
+  const rows = getFilteredPurchases();
+  const header = ['Date', 'Product', 'Category', 'Quantity', 'Unit', 'UnitBuyPrice', 'TotalBuyPrice', 'Supplier', 'Note'];
+  const csvLines = [header.join(',')];
+  rows.forEach((p) => {
+    const vals = [p.purchaseDate, p.productName, p.category, p.quantity, p.unit, p.unitBuyPrice, p.totalBuyPrice, p.supplierName, p.note]
+      .map((v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`);
+    csvLines.push(vals.join(','));
+  });
+  const blob = new Blob(['\uFEFF' + csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `purchases_${getLocalDateKey()}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(link.href);
+};
+
 // ----------------- 5. ANALYTICS VIEW -----------------
 function summarizeSales(salesList) {
   let totalRevenue = 0, totalCost = 0, totalProfit = 0, totalPaid = 0, totalDue = 0;
   const itemMap = {};
+  const customerSet = new Set();
+  const unitMap = {};
   salesList.forEach((s) => {
     totalRevenue += Number(s.netPayable || 0);
     totalCost += Number(s.totalCost || 0);
     totalProfit += Number(s.profit || 0);
     totalPaid += Number(s.paidAmount || 0);
     totalDue += Number(s.dueAmount || 0);
+    const cname = String(s.customerName || '').trim();
+    if (cname) customerSet.add(cname.toLowerCase());
     (s.items || []).forEach((it) => {
       const title = cleanProductTitle(it.productName);
-      const key = `${title}__${it.unit}`;
-      if (!itemMap[key]) itemMap[key] = { name: title, unit: it.unit, qty: 0, amount: 0 };
-      itemMap[key].qty += Number(it.quantity || 0);
-      itemMap[key].amount += Number(it.totalAmount || 0);
+      const unit = String(it.unit || 'পিস');
+      const qty = Number(it.quantity || 0);
+      const amount = Number(it.totalAmount || 0);
+      const cost = Number(it.buyPrice || 0) * qty;
+      const profit = it.profit != null ? Number(it.profit) : (amount - cost);
+      const key = `${title}__${unit}`;
+      if (!itemMap[key]) itemMap[key] = { name: title, unit, qty: 0, amount: 0, profit: 0 };
+      itemMap[key].qty += qty;
+      itemMap[key].amount += amount;
+      itemMap[key].profit += profit;
+      unitMap[unit] = (unitMap[unit] || 0) + qty;
     });
   });
   return {
     count: salesList.length,
+    uniqueCustomersCount: customerSet.size,
     totalRevenue,
     totalCost,
     totalProfit,
@@ -3392,13 +3970,26 @@ function summarizeSales(salesList) {
     totalDue,
     profitMargin: totalRevenue > 0 ? ((totalProfit / totalRevenue) * 100).toFixed(1) : '0',
     itemBreakdown: Object.values(itemMap).sort((a, b) => b.amount - a.amount),
+    unitBreakdown: Object.keys(unitMap).map((unit) => ({ unit, qty: unitMap[unit] })),
   };
 }
 
 function renderAnalytics(container) {
   const isBn = state.lang === 'bn';
   const mode = state.analyticsMode || 'daily';
+  const namesSet = new Set([...state.customers.map((c) => c.name), ...state.sales.map((s) => s.customerName).filter(Boolean)]);
+  const customerNames = Array.from(namesSet);
   let bodyHtml = '';
+
+  const renderProductBreakdownTable = (summary, emptyMsg) => {
+    if (summary.itemBreakdown.length === 0) {
+      return `<p style="color:var(--color-text-muted); margin-bottom:14px;">${emptyMsg}</p>`;
+    }
+    const unitBadges = summary.unitBreakdown && summary.unitBreakdown.length > 0
+      ? `<div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;">${summary.unitBreakdown.map((u) => `<span class="status-pill status-in-stock font-mono">${Number(u.qty.toFixed(2))} ${esc(u.unit)}</span>`).join('')}</div>`
+      : '';
+    return `${unitBadges}<div class="table-responsive" style="margin-bottom:18px;"><table class="data-table"><thead><tr><th>${isBn ? 'পণ্য' : 'Product'}</th><th class="text-right">${isBn ? 'মোট পরিমাণ' : 'Total Qty'}</th><th class="text-right">${isBn ? 'মোট বিক্রি' : 'Total Sales'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th></tr></thead><tbody>${summary.itemBreakdown.map((it) => `<tr><td><div class="product-name-flex">${renderProductThumbHtml(null, 'thumb-xs', it.name)}<strong>${esc(it.name)}</strong></div></td><td class="text-right font-mono" style="font-weight:800; color:var(--color-primary)">${Number(it.qty.toFixed(2))} ${esc(it.unit)}</td><td class="text-right font-mono" style="font-weight:800">${formatTaka(it.amount)}</td><td class="text-right font-mono" style="font-weight:800; color:#6366f1;">${formatProfitValue(it.profit)}</td></tr>`).join('')}</tbody></table></div>`;
+  };
 
   if (mode === 'daily') {
     const dailySales = state.sales.filter((s) => extractSaleDateKey(s.date) === state.analyticsDailyDate);
@@ -3433,41 +4024,72 @@ function renderAnalytics(container) {
       </div>
     `;
   } else if (mode === 'period') {
-    const ws = summarizeSales(state.sales.filter((s) => isDateWithinLastDays(extractSaleDateKey(s.date), 7)));
-    const monthlySales = state.sales.filter((s) => extractSaleDateKey(s.date).slice(0, 7) === state.analyticsMonth);
+    const selectedCust = state.analyticsPeriodCustomer || ALL_CUSTOMERS_VALUE;
+    const isAll = selectedCust === ALL_CUSTOMERS_VALUE;
+    const matchCustomer = (s) => isAll || String(s.customerName || '').trim() === selectedCust;
+
+    const weeklySales = state.sales.filter((s) => matchCustomer(s) && isDateWithinLastDays(extractSaleDateKey(s.date), 7));
+    const ws = summarizeSales(weeklySales);
+    const monthlySales = state.sales.filter((s) => matchCustomer(s) && extractSaleDateKey(s.date).slice(0, 7) === state.analyticsMonth);
     const ms = summarizeSales(monthlySales);
     const dayMap = {};
     monthlySales.forEach((s) => { const dk = extractSaleDateKey(s.date); if (!dayMap[dk]) dayMap[dk] = []; dayMap[dk].push(s); });
     const monthDays = Object.keys(dayMap).sort().reverse().map((dk) => ({ dateKey: dk, summary: summarizeSales(dayMap[dk]) }));
 
+    const filterLabel = isAll ? (isBn ? 'সকল গ্রাহক (সম্মিলিত)' : 'All Customers (Combined)') : esc(selectedCust);
+
     bodyHtml = `
       <div class="panel" style="margin-bottom:20px;">
-        <div class="panel-header panel-header-indigo" style="color:#fff;"><span class="panel-title">📈 ${isBn ? 'গত ৭ দিনের সারসংক্ষেপ' : 'Weekly (7 Days)'}</span><span style="font-weight:800;">${ws.count} ${isBn ? 'টি মেমো' : 'memos'}</span></div>
-        <div class="panel-body"><div class="kpi-grid" style="margin-bottom:0;">
-          <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? '৭ দিনের বিক্রি' : '7-Day Sales'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(ws.totalRevenue)}</div></div>
-          <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'ক্রয় খরচ' : 'Cost'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ws.totalCost)}</div></div>
-          <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'সাপ্তাহিক লাভ' : 'Weekly Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(ws.totalProfit)}</div></div>
-          <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? '৭ দিনের বাকি' : 'Due'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ws.totalDue)}</div></div>
-        </div></div>
+        <div class="panel-body" style="padding:14px 20px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;">
+          <div style="font-weight:800;">👥 ${isBn ? 'গ্রাহক ফিল্টার:' : 'Customer Filter:'} <span style="color:var(--color-primary);">${filterLabel}</span></div>
+          <select class="form-control" style="width:auto; min-width:220px; font-weight:800;" onchange="state.analyticsPeriodCustomer=this.value; render()">
+            <option value="${ALL_CUSTOMERS_VALUE}" ${isAll ? 'selected' : ''}>👥 ${isBn ? 'সকল গ্রাহক (All Customers)' : 'All Customers'}</option>
+            ${customerNames.map((cn) => `<option value="${esc(cn)}" ${cn === selectedCust ? 'selected' : ''}>${esc(cn)}</option>`).join('')}
+          </select>
+        </div>
       </div>
+
+      <div class="panel" style="margin-bottom:20px;">
+        <div class="panel-header panel-header-indigo" style="color:#fff; flex-wrap:wrap; gap:8px;">
+          <span class="panel-title">📈 ${isBn ? 'গত ৭ দিনের সারসংক্ষেপ' : 'Weekly (7 Days)'} — ${filterLabel}</span>
+          <span style="font-weight:800;">${isAll ? `${ws.uniqueCustomersCount} ${isBn ? 'জন গ্রাহক · ' : 'customers · '}` : ''}${ws.count} ${isBn ? 'টি মেমো' : 'memos'}</span>
+        </div>
+        <div class="panel-body">
+          <div class="kpi-grid" style="margin-bottom:18px;">
+            <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? '৭ দিনের বিক্রি' : '7-Day Sales'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(ws.totalRevenue)}</div></div>
+            <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'ক্রয় খরচ' : 'Cost'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ws.totalCost)}</div></div>
+            <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'সাপ্তাহিক লাভ' : 'Weekly Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(ws.totalProfit)}</div></div>
+            <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? '৭ দিনের বাকি' : 'Due'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ws.totalDue)}</div></div>
+          </div>
+          <h4 style="margin-bottom:10px; font-weight:800;">📦 ${isBn ? 'সাপ্তাহিক পণ্যভিত্তিক সম্মিলিত বিক্রি' : 'Weekly Product Breakdown'} (${filterLabel})</h4>
+          ${renderProductBreakdownTable(ws, isBn ? 'গত ৭ দিনে কোনো পণ্য বিক্রি হয়নি।' : 'No items sold in the last 7 days.')}
+        </div>
+      </div>
+
       <div class="panel">
-        <div class="panel-header" style="flex-wrap:wrap; gap:10px;"><span class="panel-title">🗓️ ${isBn ? 'মাসিক হিসাব' : 'Monthly Summary'}</span><input type="month" class="form-control font-mono" style="width:auto;" value="${state.analyticsMonth}" onchange="state.analyticsMonth=this.value; render()" /></div>
+        <div class="panel-header" style="flex-wrap:wrap; gap:10px;">
+          <span class="panel-title">🗓️ ${isBn ? 'মাসিক হিসাব' : 'Monthly Summary'} — ${filterLabel}</span>
+          <input type="month" class="form-control font-mono" style="width:auto;" value="${state.analyticsMonth}" onchange="state.analyticsMonth=this.value; render()" />
+        </div>
         <div class="panel-body">
           <div class="kpi-grid">
-            <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'মাসিক বিক্রি' : 'Monthly Revenue'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(ms.totalRevenue)}</div></div>
+            <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'মাসিক বিক্রি' : 'Monthly Revenue'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(ms.totalRevenue)}</div>${isAll ? `<div class="kpi-subtext">${ms.uniqueCustomersCount} ${isBn ? 'জন গ্রাহক' : 'customers'}</div>` : ''}</div>
             <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'মাসিক লাভ' : 'Monthly Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(ms.totalProfit)}</div></div>
             <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'মাসিক বাকি' : 'Monthly Due'}</span></div><div class="kpi-value tabular-nums">${formatTaka(ms.totalDue)}</div></div>
           </div>
+          <h4 style="margin-bottom:10px; font-weight:800;">📦 ${isBn ? 'মাসিক পণ্যভিত্তিক সম্মিলিত বিক্রি' : 'Monthly Product Breakdown'} (${filterLabel})</h4>
+          ${renderProductBreakdownTable(ms, isBn ? 'এই মাসে কোনো পণ্য বিক্রি হয়নি।' : 'No items sold this month.')}
+          <h4 style="margin-bottom:10px; font-weight:800;">📅 ${isBn ? 'তারিখ অনুযায়ী বিক্রয় তালিকা' : 'Daily Breakdown'}</h4>
           ${monthDays.length === 0 ? `<p style="color:var(--color-text-muted)">${isBn ? 'এই মাসে কোনো বিক্রয়ের তথ্য নেই' : 'No sales this month'}</p>` : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'তারিখ' : 'Date'}</th><th class="text-center">${isBn ? 'মেমো' : 'Memos'}</th><th class="text-right">${isBn ? 'বিক্রি' : 'Revenue'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'বাকি' : 'Due'}</th></tr></thead><tbody>${monthDays.map((r) => `<tr><td class="font-mono nowrap-cell" style="font-weight:800">${r.dateKey}</td><td class="text-center font-mono nowrap-cell">${r.summary.count}</td><td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800">${formatTaka(r.summary.totalRevenue)}</td><td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(r.summary.totalProfit)}</td><td class="text-right font-mono nowrap-cell tabular-nums">${formatTaka(r.summary.totalDue)}</td></tr>`).join('')}</tbody></table></div>`}
         </div>
       </div>
     `;
   } else {
-    const namesSet = new Set([...state.customers.map((c) => c.name), ...state.sales.map((s) => s.customerName).filter(Boolean)]);
-    const customerNames = Array.from(namesSet);
-    if (!state.analyticsCustomerName && customerNames.length > 0) state.analyticsCustomerName = customerNames[0];
+    if (!state.analyticsCustomerName) state.analyticsCustomerName = ALL_CUSTOMERS_VALUE;
+    const isAll = state.analyticsCustomerName === ALL_CUSTOMERS_VALUE;
+    const displayLabel = isAll ? (isBn ? 'সকল গ্রাহক (সম্মিলিত)' : 'All Customers') : state.analyticsCustomerName;
     const custSales = state.sales.filter((s) => {
-      if (s.customerName !== state.analyticsCustomerName) return false;
+      if (!isAll && s.customerName !== state.analyticsCustomerName) return false;
       const dk = extractSaleDateKey(s.date);
       if (state.analyticsCustRange === 'specific') return dk === state.analyticsCustDate;
       if (state.analyticsCustRange === '7d') return isDateWithinLastDays(dk, 7);
@@ -3480,11 +4102,14 @@ function renderAnalytics(container) {
       <div class="panel">
         <div class="panel-header" style="flex-wrap:wrap; gap:10px;">
           <div style="display:flex; align-items:center; gap:10px;">
-            ${renderAvatarSvg(null, 36, state.analyticsCustomerName)}
-            <span class="panel-title">${esc(state.analyticsCustomerName)} — ${isBn ? 'খতিয়ান ও রিপোর্ট' : 'Customer Report'}</span>
+            ${isAll ? `<div style="width:36px; height:36px; border-radius:9999px; background:linear-gradient(135deg,#059669,#0891b2); color:#fff; display:flex; align-items:center; justify-content:center; font-size:1.1rem;">👥</div>` : renderAvatarSvg(null, 36, state.analyticsCustomerName)}
+            <span class="panel-title">${esc(displayLabel)} — ${isBn ? 'খতিয়ান ও রিপোর্ট' : 'Report'}</span>
           </div>
           <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
-            <select class="form-control" style="width:auto; font-weight:800;" onchange="state.analyticsCustomerName=this.value; render()">${customerNames.map((cn) => `<option value="${esc(cn)}" ${cn === state.analyticsCustomerName ? 'selected' : ''}>${esc(cn)}</option>`).join('')}</select>
+            <select class="form-control" style="width:auto; font-weight:800;" onchange="state.analyticsCustomerName=this.value; render()">
+              <option value="${ALL_CUSTOMERS_VALUE}" ${isAll ? 'selected' : ''}>👥 ${isBn ? 'সকল গ্রাহক (All Customers)' : 'All Customers'}</option>
+              ${customerNames.map((cn) => `<option value="${esc(cn)}" ${cn === state.analyticsCustomerName ? 'selected' : ''}>${esc(cn)}</option>`).join('')}
+            </select>
             <button type="button" class="chip ${state.analyticsCustRange === 'specific' ? 'active' : ''}" onclick="state.analyticsCustRange='specific'; render()">${isBn ? 'নির্দিষ্ট দিন' : 'Day'}</button>
             ${state.analyticsCustRange === 'specific' ? `<input type="date" class="form-control font-mono" style="width:auto;" value="${state.analyticsCustDate}" onchange="state.analyticsCustDate=this.value; render()" />` : ''}
             <button type="button" class="chip ${state.analyticsCustRange === '7d' ? 'active' : ''}" onclick="state.analyticsCustRange='7d'; render()">৭ দিন</button>
@@ -3494,15 +4119,15 @@ function renderAnalytics(container) {
         </div>
         <div class="panel-body">
           <div class="kpi-grid">
-            <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isBn ? 'মোট মেমো' : 'Orders'}</span></div><div class="kpi-value tabular-nums">${cs.count}</div></div>
-            <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'মোট ক্রয়' : 'Spent'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(cs.totalRevenue)}</div></div>
-            <div class="kpi-card kpi-teal"><div class="kpi-header"><span>${isBn ? 'পরিশোধিত' : 'Paid'}</span></div><div class="kpi-value tabular-nums">${formatTaka(cs.totalPaid)}</div></div>
+            <div class="kpi-card kpi-sky"><div class="kpi-header"><span>${isAll ? (isBn ? 'গ্রাহক ও মেমো' : 'Customers & Memos') : (isBn ? 'মোট মেমো' : 'Orders')}</span></div><div class="kpi-value tabular-nums">${cs.count}</div>${isAll ? `<div class="kpi-subtext">${cs.uniqueCustomersCount} ${isBn ? 'জন গ্রাহক' : 'customers'}</div>` : ''}</div>
+            <div class="kpi-card kpi-emerald"><div class="kpi-header"><span>${isBn ? 'মোট বিক্রি' : 'Total Sales'}</span></div><div class="kpi-value tabular-nums" style="color:var(--color-primary)">${formatTaka(cs.totalRevenue)}</div></div>
+            <div class="kpi-card kpi-indigo"><div class="kpi-header"><span>${isBn ? 'মোট লাভ' : 'Total Profit'}</span>${renderProfitEyeBtn()}</div><div class="kpi-value tabular-nums" style="color:#6366f1">${formatProfitValue(cs.totalProfit)}</div></div>
             <div class="kpi-card kpi-amber"><div class="kpi-header"><span>${isBn ? 'মোট বাকি' : 'Due'}</span></div><div class="kpi-value tabular-nums" style="color:${cs.totalDue > 0 ? 'var(--color-danger)' : 'inherit'}">${formatTaka(cs.totalDue)}</div></div>
           </div>
-          <h4 style="margin-bottom:10px; font-weight:800;">${esc(state.analyticsCustomerName)} — ${isBn ? 'পণ্য অনুযায়ী মোট পরিমাণ' : 'Purchased Items'}</h4>
-          ${cs.itemBreakdown.length === 0 ? `<p style="color:var(--color-text-muted); margin-bottom:16px;">${isBn ? 'এই সময়ে কোনো পণ্য কেনেননি' : 'No items'}</p>` : `<div class="table-responsive" style="margin-bottom:20px;"><table class="data-table"><thead><tr><th>${isBn ? 'পণ্য' : 'Product'}</th><th class="text-right">${isBn ? 'মোট পরিমাণ' : 'Qty'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Value'}</th></tr></thead><tbody>${cs.itemBreakdown.map((it) => `<tr><td><div class="product-name-flex">${renderProductThumbHtml(null, 'thumb-xs', it.name)}<strong>${esc(it.name)}</strong></div></td><td class="text-right font-mono" style="font-weight:800; color:var(--color-primary)">${Number(it.qty.toFixed(2))} ${esc(it.unit)}</td><td class="text-right font-mono" style="font-weight:800">${formatTaka(it.amount)}</td></tr>`).join('')}</tbody></table></div>`}
-          <h4 style="margin-bottom:10px; font-weight:800;">${isBn ? 'মেমো তালিকা' : 'Memos'}</h4>
-          ${custSales.map((s) => `<div style="padding:10px 14px; margin-bottom:8px; border:1px solid var(--color-border); border-radius:10px; display:flex; justify-content:space-between; align-items:center; gap:10px;"><div><strong class="font-mono">${esc(s.memoNo)}</strong> · <span style="font-size:0.875rem; color:var(--color-text-subtle)">${esc(s.date)}</span><div style="font-size:0.9rem;">${esc((s.items || []).map((it) => `${cleanProductTitle(it.productName)} (${it.quantity} ${it.unit})`).join(', '))}</div></div><div class="text-right"><div class="font-mono" style="font-weight:800">${formatTaka(s.netPayable)}</div><button type="button" class="btn btn-outline btn-sm" style="margin-top:4px;" onclick="showInvoiceModal('${esc(s.id)}')">👁️ মেমো</button></div></div>`).join('')}
+          <h4 style="margin-bottom:10px; font-weight:800;">${esc(displayLabel)} — ${isBn ? 'পণ্য অনুযায়ী মোট বিক্রির হিসাব' : 'Combined Item Breakdown'}</h4>
+          ${renderProductBreakdownTable(cs, isBn ? 'এই সময়ে কোনো পণ্য বিক্রির তথ্য নেই।' : 'No items sold in this period.')}
+          <h4 style="margin-bottom:10px; font-weight:800;">${isBn ? 'মেমো তালিকা' : 'Memos'} (${custSales.length})</h4>
+          ${custSales.length === 0 ? `<p style="color:var(--color-text-muted);">${isBn ? 'কোনো মেমো পাওয়া যায়নি' : 'No memos found'}</p>` : custSales.map((s) => `<div style="padding:10px 14px; margin-bottom:8px; border:1px solid var(--color-border); border-radius:10px; display:flex; justify-content:space-between; align-items:center; gap:10px;"><div><strong class="font-mono">${esc(s.memoNo)}</strong> ${isAll ? `· <strong>${esc(s.customerName)}</strong>` : ''} · <span style="font-size:0.875rem; color:var(--color-text-subtle)">${esc(s.date)}</span><div style="font-size:0.9rem;">${esc((s.items || []).map((it) => `${cleanProductTitle(it.productName)} (${it.quantity} ${it.unit})`).join(', '))}</div></div><div class="text-right"><div class="font-mono" style="font-weight:800">${formatTaka(s.netPayable)}</div><button type="button" class="btn btn-outline btn-sm" style="margin-top:4px;" onclick="showInvoiceModal('${esc(s.id)}')">👁️ মেমো</button></div></div>`).join('')}
         </div>
       </div>
     `;
@@ -4069,6 +4694,15 @@ function ensureStandaloneEnhancements() {
   }
 
   const navLinks = document.querySelector('.nav-links');
+  if (navLinks && !navLinks.querySelector('[data-tab="purchases"]')) {
+    const b = document.createElement('button');
+    b.className = 'nav-item';
+    b.dataset.tab = 'purchases';
+    b.textContent = 'ক্রয় খতিয়ান';
+    const historyBtn = navLinks.querySelector('[data-tab="history"]');
+    if (historyBtn) navLinks.insertBefore(b, historyBtn);
+    else navLinks.appendChild(b);
+  }
   if (navLinks && !navLinks.querySelector('[data-tab="analytics"]')) {
     const b = document.createElement('button');
     b.className = 'nav-item';
@@ -4077,6 +4711,15 @@ function ensureStandaloneEnhancements() {
     navLinks.appendChild(b);
   }
   const mobileNav = document.querySelector('.mobile-nav');
+  if (mobileNav && !mobileNav.querySelector('[data-tab="purchases"]')) {
+    const b = document.createElement('button');
+    b.className = 'mobile-nav-item';
+    b.dataset.tab = 'purchases';
+    b.textContent = 'ক্রয় খতিয়ান';
+    const historyBtn = mobileNav.querySelector('[data-tab="history"]');
+    if (historyBtn) mobileNav.insertBefore(b, historyBtn);
+    else mobileNav.appendChild(b);
+  }
   if (mobileNav && !mobileNav.querySelector('[data-tab="analytics"]')) {
     const b = document.createElement('button');
     b.className = 'mobile-nav-item';
