@@ -1354,3 +1354,267 @@ footer {
     font-size: 0.9rem;
   }
 }
+
+/* ==========================================================================
+   Sales History & Clean Receipt UI (Separate Date/Weekday/Time + Colored Chips)
+   ========================================================================== */
+.sale-date-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.sale-date-subrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 8px;
+  font-size: 0.78rem;
+  font-weight: 800;
+  line-height: 1.4;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.meta-chip-date {
+  background-color: #f0f9ff;
+  color: #0c4a6e;
+  border-color: #bae6fd;
+}
+.meta-chip-day {
+  background-color: #f5f3ff;
+  color: #4c1d95;
+  border-color: #ddd6fe;
+}
+.meta-chip-time {
+  background-color: #fffbeb;
+  color: #78350f;
+  border-color: #fde68a;
+}
+
+[data-theme="dark"] .meta-chip-date,
+html.dark .meta-chip-date {
+  background-color: rgba(14, 165, 233, 0.16);
+  color: #bae6fd;
+  border-color: rgba(56, 189, 248, 0.35);
+}
+[data-theme="dark"] .meta-chip-day,
+html.dark .meta-chip-day {
+  background-color: rgba(139, 92, 246, 0.16);
+  color: #ddd6fe;
+  border-color: rgba(167, 139, 250, 0.35);
+}
+[data-theme="dark"] .meta-chip-time,
+html.dark .meta-chip-time {
+  background-color: rgba(245, 158, 11, 0.16);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.sale-product-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 240px;
+  max-width: 520px;
+}
+
+.prod-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border);
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.prod-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+.prod-chip-name {
+  font-weight: 800;
+}
+
+.prod-chip-qty {
+  opacity: 0.84;
+  font-weight: 700;
+}
+
+.prod-chip-price {
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle category themes - Light Mode */
+.prod-chip-crate { background: #fffbeb; color: #78350f; border-color: #fde68a; }
+.prod-chip-crate .prod-chip-dot { background: #f59e0b; }
+.prod-chip-carton { background: #fff7ed; color: #7c2d12; border-color: #fed7aa; }
+.prod-chip-carton .prod-chip-dot { background: #f97316; }
+.prod-chip-belt { background: #f5f3ff; color: #4c1d95; border-color: #ddd6fe; }
+.prod-chip-belt .prod-chip-dot { background: #8b5cf6; }
+.prod-chip-paper { background: #f0f9ff; color: #0c4a6e; border-color: #bae6fd; }
+.prod-chip-paper .prod-chip-dot { background: #0ea5e9; }
+.prod-chip-sack-water { background: #ecfeff; color: #164e63; border-color: #a5f3fc; }
+.prod-chip-sack-water .prod-chip-dot { background: #06b6d4; }
+.prod-chip-sack-net { background: #ecfdf5; color: #064e3b; border-color: #a7f3d0; }
+.prod-chip-sack-net .prod-chip-dot { background: #10b981; }
+.prod-chip-sack-blue { background: #eff6ff; color: #1e3a8a; border-color: #bfdbfe; }
+.prod-chip-sack-blue .prod-chip-dot { background: #3b82f6; }
+.prod-chip-sack-white { background: #eef2ff; color: #312e81; border-color: #c7d2fe; }
+.prod-chip-sack-white .prod-chip-dot { background: #6366f1; }
+.prod-chip-other { background: #f0fdfa; color: #134e4a; border-color: #99f6e4; }
+.prod-chip-other .prod-chip-dot { background: #14b8a6; }
+
+/* Subtle category themes - Dark Mode */
+[data-theme="dark"] .prod-chip-crate, html.dark .prod-chip-crate { background: rgba(245, 158, 11, 0.14); color: #fde68a; border-color: rgba(245, 158, 11, 0.35); }
+[data-theme="dark"] .prod-chip-carton, html.dark .prod-chip-carton { background: rgba(249, 115, 22, 0.14); color: #fed7aa; border-color: rgba(249, 115, 22, 0.35); }
+[data-theme="dark"] .prod-chip-belt, html.dark .prod-chip-belt { background: rgba(139, 92, 246, 0.14); color: #ddd6fe; border-color: rgba(139, 92, 246, 0.35); }
+[data-theme="dark"] .prod-chip-paper, html.dark .prod-chip-paper { background: rgba(14, 165, 233, 0.14); color: #bae6fd; border-color: rgba(14, 165, 233, 0.35); }
+[data-theme="dark"] .prod-chip-sack-water, html.dark .prod-chip-sack-water { background: rgba(6, 182, 212, 0.14); color: #a5f3fc; border-color: rgba(6, 182, 212, 0.35); }
+[data-theme="dark"] .prod-chip-sack-net, html.dark .prod-chip-sack-net { background: rgba(16, 185, 129, 0.14); color: #a7f3d0; border-color: rgba(16, 185, 129, 0.35); }
+[data-theme="dark"] .prod-chip-sack-blue, html.dark .prod-chip-sack-blue { background: rgba(59, 130, 246, 0.14); color: #bfdbfe; border-color: rgba(59, 130, 246, 0.35); }
+[data-theme="dark"] .prod-chip-sack-white, html.dark .prod-chip-sack-white { background: rgba(99, 102, 241, 0.14); color: #c7d2fe; border-color: rgba(99, 102, 241, 0.35); }
+[data-theme="dark"] .prod-chip-other, html.dark .prod-chip-other { background: rgba(20, 184, 166, 0.14); color: #99f6e4; border-color: rgba(20, 184, 166, 0.35); }
+
+/* Clean Bengali Receipt Modal */
+.clean-receipt-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.clean-receipt-customer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.clean-receipt-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.clean-receipt-meta-box {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.clean-receipt-meta-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  opacity: 0.8;
+}
+
+.clean-receipt-meta-value {
+  font-size: 0.9rem;
+  font-weight: 800;
+}
+
+.clean-receipt-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.clean-receipt-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border);
+}
+
+.clean-receipt-totals {
+  background-color: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.clean-receipt-total-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.92rem;
+  font-weight: 700;
+}
+
+.clean-receipt-total-row.grand {
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: var(--color-text-main);
+}
+
+.clean-receipt-total-row.divider {
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border);
+}
+
+.clean-receipt-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 12px;
+  border-radius: 9999px;
+  font-size: 0.8rem;
+  font-weight: 800;
+  border: 1px solid transparent;
+}
+
+.clean-receipt-status-badge.paid {
+  background: #ecfdf5;
+  color: #065f46;
+  border-color: #a7f3d0;
+}
+.clean-receipt-status-badge.due {
+  background: #fff1f2;
+  color: #9f1239;
+  border-color: #fecdd3;
+}
+[data-theme="dark"] .clean-receipt-status-badge.paid,
+html.dark .clean-receipt-status-badge.paid {
+  background: rgba(16, 185, 129, 0.16);
+  color: #a7f3d0;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+[data-theme="dark"] .clean-receipt-status-badge.due,
+html.dark .clean-receipt-status-badge.due {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fecdd3;
+  border-color: rgba(244, 63, 94, 0.35);
+}
+
+@media (max-width: 600px) {
+  .clean-receipt-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
