@@ -47,7 +47,8 @@
         <!-- Desktop Navigation Tabs -->
         <nav class="nav-links">
           <button class="nav-item active" data-tab="dashboard">ড্যাশবোর্ড ও বিক্রি</button>
-          <button class="nav-item" data-tab="products">পণ্যের তালিকা ও স্টক</button>
+          <button class="nav-item" data-tab="products">পণ্য ও স্টক</button>
+          <button class="nav-item" data-tab="purchases">ক্রয় খতিয়ান</button>
           <button class="nav-item" data-tab="history">বিক্রির ইতিহাস ও খতিয়ান</button>
           <button class="nav-item" data-tab="restock">স্টক রিস্টক ও অডিট</button>
           <button class="nav-item" data-tab="analytics">হিসাব ও রিপোর্ট</button>
@@ -58,7 +59,8 @@
           <button id="font-settings-btn" class="btn btn-outline btn-sm" title="ফন্ট সাইজ ও বোল্ড সেটিংস" onclick="openFontSettingsModal()">🔤 ফন্ট</button>
           <button id="theme-toggle-btn" class="btn btn-outline btn-sm" title="ডার্ক / লাইট মোড">🌙 ডার্ক</button>
           <button id="lang-toggle-btn" class="btn btn-outline btn-sm">English</button>
-          <button id="reset-data-btn" class="btn-icon" title="নমুনা ডেটায় রিসেট করুন">
+          <button id="supervisor-auth-btn" class="btn btn-outline btn-sm" title="সুপারভাইজার লগইন" onclick="openSupervisorLoginModal()">🔒 লগইন</button>
+          <button id="reset-data-btn" class="btn-icon" style="display:none;" title="নমুনা ডেটায় রিসেট করুন">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
               <path d="M3 3v5h5"/>
@@ -66,7 +68,7 @@
               <path d="M16 21h5v-5"/>
             </svg>
           </button>
-          <button class="btn btn-primary" onclick="state.currentTab='dashboard'; render();">
+          <button id="header-new-sale-btn" class="btn btn-primary" onclick="if (isSupervisorUser()) { state.currentTab='dashboard'; render(); } else { openSupervisorLoginModal(); }">
             <span>+</span>
             <span>নতুন বিক্রি</span>
           </button>
@@ -78,6 +80,7 @@
     <div class="mobile-nav">
       <button class="mobile-nav-item active" data-tab="dashboard">ড্যাশবোর্ড</button>
       <button class="mobile-nav-item" data-tab="products">পণ্য তালিকা</button>
+      <button class="mobile-nav-item" data-tab="purchases">ক্রয় খতিয়ান</button>
       <button class="mobile-nav-item" data-tab="history">বিক্রির ইতিহাস</button>
       <button class="mobile-nav-item" data-tab="restock">রিস্টক</button>
       <button class="mobile-nav-item" data-tab="analytics">হিসাব ও রিপোর্ট</button>
@@ -133,6 +136,21 @@
       </div>
       <form id="product-modal-form">
         <div class="modal-body">
+          <div id="modal-prod-image-box" class="modal-image-box">
+            <div id="modal-prod-image-preview"></div>
+            <div style="flex:1; min-width:200px;">
+              <label class="form-label" style="margin-bottom:6px;">পণ্যের ছবি (Supabase Storage / URL)</label>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+                  📷 ছবি আপলোড (Bucket 01)
+                  <input type="file" id="modal-prod-image-file" accept="image/*" style="display:none" onchange="handleModalProductImageUpload(this)" />
+                </label>
+                <button type="button" id="modal-prod-image-remove" class="btn btn-outline btn-sm" style="color:var(--color-danger); display:none;" onclick="clearModalProductImage()">✕ ছবি সরান</button>
+              </div>
+              <input type="url" id="modal-prod-image-url" class="form-control font-mono" style="padding:6px 10px; font-size:0.85rem;" placeholder="https://.../storage/v1/object/public/01/..." oninput="syncModalProductImageUrl(this.value)" />
+              <div id="modal-prod-image-status" style="font-size:0.78rem; color:var(--color-text-muted); margin-top:4px;"></div>
+            </div>
+          </div>
           <div class="form-group">
             <label class="form-label">পণ্যের নাম ও সাইজ *</label>
             <input type="text" id="modal-prod-name" class="form-control" placeholder="যেমন: ক্যারেট - ১নং" required />
@@ -228,9 +246,25 @@
     </div>
   </div>
 
+  <!-- Supervisor Login Modal -->
+  <div id="supervisor-login-modal-overlay" class="modal-overlay">
+    <div class="modal-card" style="max-width:440px;">
+      <div class="modal-header panel-header-indigo" style="color:#fff;">
+        <div>
+          <h3 style="font-size:1.1rem; font-weight:800;">🛡️ সুপারভাইজার অ্যাক্সেস</h3>
+          <div style="font-size:0.82rem; opacity:0.9;">ছবি, তথ্য পরিবর্তন ও বিক্রি এন্ট্রির জন্য লগইন করুন</div>
+        </div>
+        <button type="button" class="btn-icon" style="color:#fff;" onclick="closeSupervisorLoginModal()">✕</button>
+      </div>
+      <div class="modal-body" id="supervisor-login-modal-body">
+        <!-- Rendered dynamically by script.js -->
+      </div>
+    </div>
+  </div>
+
   <!-- Supabase JS SDK (CDN) -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <!-- Standalone Script -->
-  <script src="./script.js"></script>
+  <script src="./app.js"></script>
 </body>
 </html>
