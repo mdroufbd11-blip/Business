@@ -496,10 +496,54 @@ function getLocalMonthKey(dateObj) {
   const d = dateObj || new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
-function getLocalDateTimeForDate(dateKey) {
+function getLocalDateTimeForDate(dateKey, optionalTime) {
   const now = new Date();
-  const base = dateKey && /^\d{4}-\d{2}-\d{2}$/.test(dateKey) ? dateKey : getLocalDateKey(now);
-  return `${base} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const todayKey = getLocalDateKey(now);
+  const base =
+    dateKey && /^\d{4}-\d{2}-\d{2}$/.test(String(dateKey).trim())
+      ? String(dateKey).trim()
+      : todayKey;
+  const trimmedTime = String(optionalTime || '').trim();
+  const timeMatch = trimmedTime.match(/^(\d{1,2}):(\d{2})/);
+  if (timeMatch) {
+    const h = Number(timeMatch[1]);
+    const m = Number(timeMatch[2]);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      return `${base} ${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    }
+  }
+  if (base === todayKey) {
+    return `${base} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  }
+  return base;
+}
+function getSaleSortTimestamp(dateStr) {
+  const raw = String(dateStr || '').trim();
+  if (!raw) return 0;
+  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]) - 1;
+    const day = Number(match[3]);
+    const hour = match[4] !== undefined ? Number(match[4]) : 0;
+    const minute = match[5] !== undefined ? Number(match[5]) : 0;
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    const dt = new Date(year, month, day, hour, minute, second);
+    return isNaN(dt.getTime()) ? 0 : dt.getTime();
+  }
+  const parsed = new Date(raw).getTime();
+  return isNaN(parsed) ? 0 : parsed;
+}
+function sortSalesByDate(list, order) {
+  const dir = order === 'asc' ? 1 : -1;
+  return [...(list || [])].sort((a, b) => {
+    const ta = getSaleSortTimestamp(a && a.date);
+    const tb = getSaleSortTimestamp(b && b.date);
+    if (ta !== tb) return (ta - tb) * dir;
+    const cmpDate = String((a && a.date) || '').localeCompare(String((b && b.date) || ''));
+    if (cmpDate !== 0) return cmpDate * dir;
+    return String((a && a.id) || '').localeCompare(String((b && b.id) || '')) * dir;
+  });
 }
 function extractSaleDateKey(rawDate) {
   if (!rawDate) return '';
@@ -735,7 +779,8 @@ function buildCombinedInvoiceItems(salesList) {
   }
   return Array.from(map.values());
 }
-function groupSalesByCustomer(salesList) {
+function groupSalesByCustomer(salesList, sortOrder) {
+  const activeSort = sortOrder === 'asc' ? 'asc' : 'desc';
   const groups = [];
   const indexed = (salesList || []).map((sale, idx) => ({ sale, idx }));
 
@@ -780,15 +825,19 @@ function groupSalesByCustomer(salesList) {
     target.entries.push(entry);
   }
 
-  return groups.map((g) => {
-    const newestEntry = g.entries[0];
+  const groupedList = groups.map((g) => {
     const chronological = [...g.entries]
       .sort((a, b) => {
+        const ta = getSaleSortTimestamp(a.sale.date);
+        const tb = getSaleSortTimestamp(b.sale.date);
+        if (ta !== tb) return ta - tb;
         const cmp = String(a.sale.date || '').localeCompare(String(b.sale.date || ''));
         if (cmp !== 0) return cmp;
-        return b.idx - a.idx;
+        return a.idx - b.idx;
       })
       .map((e) => e.sale);
+    const earliestSale = chronological[0];
+    const newestSale = chronological[chronological.length - 1];
 
     const itemMap = new Map();
     let totalAmount = 0;
@@ -833,7 +882,6 @@ function groupSalesByCustomer(salesList) {
       }
     }
 
-    const newestSale = newestEntry.sale;
     const saleIds = g.entries.map((e) => String(e.sale.id));
     const memoNos = chronological.map((s) => s.memoNo).filter(Boolean);
 
@@ -842,6 +890,7 @@ function groupSalesByCustomer(salesList) {
       customerName: g.customerName,
       customerPhone: g.customerPhone,
       Image: g.Image,
+      earliestDate: earliestSale.date || '',
       latestDate: newestSale.date || '',
       latestMemoNo: newestSale.memoNo || memoNos[memoNos.length - 1] || '',
       memoNos,
@@ -858,6 +907,14 @@ function groupSalesByCustomer(salesList) {
       dueAmount: Number(dueAmount.toFixed(2)),
       paymentMethodLabel: Array.from(paymentSet).join(', ') || newestSale.paymentMethod || 'ক্যাশ (Cash)',
     };
+  });
+
+  const dir = activeSort === 'asc' ? 1 : -1;
+  return groupedList.sort((a, b) => {
+    const ta = getSaleSortTimestamp(activeSort === 'asc' ? a.earliestDate : a.latestDate);
+    const tb = getSaleSortTimestamp(activeSort === 'asc' ? b.earliestDate : b.latestDate);
+    if (ta !== tb) return (ta - tb) * dir;
+    return a.customerName.localeCompare(b.customerName) * dir;
   });
 }
 window.toggleProfitVisibility = function() {
@@ -937,6 +994,7 @@ const state = {
   theme: loadSavedTheme(),
   typography: Object.assign({}, DEFAULT_TYPOGRAPHY, loadJsonStorage(STORAGE_KEYS.TYPOGRAPHY, {})),
   sessionDate: getLocalDateKey(),
+  sessionTime: '',
   selectedCustomerId: 'cust_1',
   posCustomerName: 'সাইফুল ইসলাম',
   posCustomerPhone: '01711-223344',
@@ -958,6 +1016,7 @@ const state = {
   salesDueFilter: 'all',
   salesDateMode: 'today',
   salesFilterDate: getLocalDateKey(),
+  salesSortOrder: 'desc',
   analyticsMode: 'daily',
   analyticsDailyDate: getLocalDateKey(),
   analyticsMonth: getLocalMonthKey(),
@@ -1468,7 +1527,7 @@ window.loadState = async function() {
 
   if (!supabaseClient) {
     state.products = fallbackProducts.length > 0 ? fallbackProducts : JSON.parse(JSON.stringify(INITIAL_PRODUCTS));
-    state.sales = fallbackSales;
+    state.sales = sortSalesByDate(fallbackSales, 'desc');
     state.purchases = fallbackPurchases;
     state.syncMode = 'local';
     state.syncMessage = 'Supabase SDK লোড হয়নি, লোকাল স্টোরেজে চলছে';
@@ -1511,7 +1570,7 @@ window.loadState = async function() {
     if (prodRes.error || salesRes.error) {
       const errObj = prodRes.error || salesRes.error;
       state.products = fallbackProducts.length > 0 ? fallbackProducts : JSON.parse(JSON.stringify(INITIAL_PRODUCTS));
-      state.sales = fallbackSales;
+      state.sales = sortSalesByDate(fallbackSales, 'desc');
       state.syncMode = 'local';
       state.syncMessage = errObj.message || 'Supabase fetch error';
     } else {
@@ -1565,6 +1624,7 @@ window.loadState = async function() {
           state.sales.push(s);
         }
       });
+      state.sales = sortSalesByDate(state.sales, 'desc');
       syncCustomerImagesFromSales();
 
       if (state.customers.length > 0) {
@@ -1583,7 +1643,7 @@ window.loadState = async function() {
     }
   } catch (err) {
     state.products = fallbackProducts.length > 0 ? fallbackProducts : JSON.parse(JSON.stringify(INITIAL_PRODUCTS));
-    state.sales = fallbackSales;
+    state.sales = sortSalesByDate(fallbackSales, 'desc');
     state.purchases = fallbackPurchases;
     syncCustomerImagesFromSales();
     state.syncMode = 'local';
@@ -2394,7 +2454,7 @@ function renderSyncNoticeBanner() {
 }
 
 window.render = function() {
-  document.querySelectorAll('.nav-item, .mobile-nav-item').forEach((el) => {
+  document.querySelectorAll('.nav-item, .mobile-nav-item, [data-tab]').forEach((el) => {
     el.classList.toggle('active', el.dataset.tab === state.currentTab);
   });
   const langBtn = document.getElementById('lang-toggle-btn');
@@ -2485,10 +2545,14 @@ function renderDashboard(container) {
   const isBn = state.lang === 'bn';
   const todayKey = getLocalDateKey();
   const sessionDate = state.sessionDate || todayKey;
+  const sessionTime = state.sessionTime || '';
   const bnDateInfo = getBengaliDateInfo(sessionDate);
   const availableProducts = state.products.filter((p) => p.stock > 0 && p.sell_price > 0);
-  const sessionSales = state.sales.filter((s) => extractSaleDateKey(s.date) === sessionDate);
-  const groupedSessionSales = groupSalesByCustomer(sessionSales);
+  const sessionSales = sortSalesByDate(
+    state.sales.filter((s) => extractSaleDateKey(s.date) === sessionDate),
+    'desc'
+  );
+  const groupedSessionSales = groupSalesByCustomer(sessionSales, 'desc');
 
   // Sync cart items with current stock
   state.cart = state.cart.filter((item) => {
@@ -2509,6 +2573,11 @@ function renderDashboard(container) {
       <div style="display:flex; flex-wrap:wrap; align-items:center; gap:10px;">
         <span style="font-weight:800;">📅 ${isBn ? 'বিক্রি সেশনের তারিখ:' : 'Session Date:'}</span>
         <input type="date" class="form-control font-mono" style="width:auto; padding:6px 12px; font-weight:800;" value="${sessionDate}" onchange="if(this.value){state.sessionDate=this.value; render();}" />
+        <div class="session-time-wrap">
+          <label for="pos-top-session-time" style="font-size:0.8rem; font-weight:800; color:var(--color-text-muted); white-space:nowrap;">${isBn ? 'সময় (ঐচ্ছিক):' : 'Time (opt):'}</label>
+          <input id="pos-top-session-time" type="time" class="form-control font-mono" style="width:auto; padding:6px 10px; font-weight:800;" value="${esc(sessionTime)}" onchange="state.sessionTime=this.value; render();" />
+          ${sessionTime ? `<button type="button" class="btn btn-outline btn-sm" style="padding:4px 8px;" title="${isBn ? 'সময় মুছুন' : 'Clear time'}" onclick="state.sessionTime=''; render();">✕</button>` : ''}
+        </div>
         <div class="session-date-meta">
           <span class="session-greg-date">${isBn ? bnDateInfo.gregorianBn : sessionDate}</span>
           <span class="session-meta-dot" aria-hidden="true">·</span>
@@ -2516,7 +2585,7 @@ function renderDashboard(container) {
         </div>
         ${sessionDate === todayKey
           ? ''
-          : `<button type="button" class="btn btn-outline btn-sm" onclick="state.sessionDate='${todayKey}'; render();">${isBn ? 'আজকের তারিখে ফিরুন' : 'Reset Today'}</button>`}
+          : `<button type="button" class="btn btn-outline btn-sm" onclick="state.sessionDate='${todayKey}'; state.sessionTime=''; render();">${isBn ? 'আজকের তারিখে ফিরুন' : 'Reset Today'}</button>`}
       </div>
       <div style="display:flex; flex-wrap:wrap; gap:8px;">
         <button type="button" class="btn btn-outline btn-sm" onclick="openFontSettingsModal()">🔤 ${isBn ? 'ফন্ট ও স্টাইল' : 'Font & Style'}</button>
@@ -2601,7 +2670,7 @@ function renderDashboard(container) {
             </div>
 
             <div style="border-top:1px solid var(--color-border); padding-top:20px; margin-top:14px;">
-              <div class="pos-step-header"><div class="pos-step-title"><span class="step-badge" style="background:#0d9488">৪</span><span>${isBn ? 'পেমেন্ট ও মেমো চূড়ান্ত করুন' : 'Payment & Checkout'}</span></div></div>
+              <div class="pos-step-header"><div class="pos-step-title"><span class="step-badge" style="background:#0d9488">৪</span><span>${isBn ? 'পেমেন্ট ও বিক্রয় চূড়ান্ত করুন' : 'Payment & Checkout'}</span></div></div>
               <div class="grid-3 form-group">
                 <div>
                   <label class="form-label">${isBn ? 'পেমেন্ট মাধ্যম' : 'Payment Method'}</label>
@@ -2613,9 +2682,30 @@ function renderDashboard(container) {
                 <div><label class="form-label">${isBn ? 'পরিশোধিত টাকা (৳)' : 'Paid Amount (৳)'}</label><input type="number" id="pos-paid" class="form-control font-mono" value="${esc(state.posPaidAmount)}" ${isSupervisorUser() ? '' : 'disabled'} placeholder="${isBn ? 'পূর্ণ টাকা' : 'Full amount'}" oninput="state.posPaidAmount=this.value; updatePosCalculations()" /></div>
               </div>
               <div class="form-group"><label class="form-label">${isBn ? 'চালানের নোট (ঐচ্ছিক)' : 'Note'}</label><input type="text" id="pos-note" class="form-control" value="${esc(state.posNote)}" ${isSupervisorUser() ? '' : 'disabled'} oninput="state.posNote=this.value" placeholder="${isBn ? 'যেমন: আড়তে ডেলিভারি দেওয়া হয়েছে' : 'Delivery note...'}" /></div>
+              <div class="session-inline-datetime ${sessionDate !== todayKey ? 'is-backdated' : ''}">
+                <div class="grid-2" style="gap:10px;">
+                  <div>
+                    <label class="form-label" style="font-size:0.82rem; margin-bottom:4px;">${isBn ? 'বিক্রি সেশনের তারিখ' : 'Sale Session Date'}</label>
+                    <input type="date" class="form-control font-mono" style="font-weight:800;" value="${sessionDate}" ${isSupervisorUser() ? '' : 'disabled'} onchange="if(this.value){state.sessionDate=this.value; render();}" />
+                  </div>
+                  <div>
+                    <label class="form-label" style="font-size:0.82rem; margin-bottom:4px;">${isBn ? 'সময় (ঐচ্ছিক)' : 'Time (Optional)'}</label>
+                    <div style="display:flex; gap:6px; align-items:center;">
+                      <input type="time" class="form-control font-mono" style="font-weight:800;" value="${esc(sessionTime)}" ${isSupervisorUser() ? '' : 'disabled'} onchange="state.sessionTime=this.value; render();" />
+                      ${(sessionTime && isSupervisorUser()) ? `<button type="button" class="btn btn-outline btn-sm" style="padding:8px 10px;" onclick="state.sessionTime=''; render();">✕</button>` : ''}
+                    </div>
+                  </div>
+                </div>
+                <div class="session-inline-hint">
+                  <span>${sessionDate !== todayKey
+                    ? (isBn ? `পুরনো তারিখ নির্বাচিত (${bnDateInfo.gregorianBn}) — এই তারিখেই বিক্রি সেভ হবে। সময় ফাঁকা রাখলে শুধু তারিখ সেভ হবে।` : `Backdated entry (${sessionDate}) — sale will be saved to this date.`)
+                    : (isBn ? 'সময় ফাঁকা রাখলে আজকের বর্তমান সময় স্বয়ংক্রিয়ভাবে যুক্ত হবে।' : 'Leave time blank to use current local time.')}</span>
+                  ${(sessionDate !== todayKey && isSupervisorUser()) ? `<button type="button" class="btn-link-reset" onclick="state.sessionDate='${todayKey}'; state.sessionTime=''; render();">${isBn ? 'আজকের তারিখে ফিরুন' : 'Reset Today'}</button>` : ''}
+                </div>
+              </div>
               ${isSupervisorUser() ? `
                 <button type="submit" class="btn btn-primary" style="width:100%; padding:15px; font-size:1.1rem; font-weight:800;" ${state.isSubmitting ? 'disabled' : ''}>
-                  <span>✓</span><span>${isBn ? 'বিক্রি নিশ্চিত করুন ও মেমো তৈরি করুন' : 'Confirm Sale & Generate Memo'}</span>
+                  <span>✓</span><span>${isBn ? 'বিক্রি নিশ্চিত করুন ও রসিদ তৈরি করুন' : 'Confirm Sale & Create Receipt'}</span>
                 </button>
               ` : `
                 <button type="button" class="btn btn-outline" style="width:100%; padding:15px; font-size:1.02rem; font-weight:800; border-color:rgba(245,158,11,0.5); color:#d97706;" onclick="openSupervisorLoginModal()">
@@ -2662,19 +2752,19 @@ function renderDashboard(container) {
       </div>
       ${groupedSessionSales.length === 0
         ? `<div style="padding:32px; text-align:center; color:var(--color-text-muted); font-weight:700;">${isBn ? `${sessionDate} তারিখে এখনো কোনো বিক্রি রেকর্ড হয়নি।` : `No sales recorded on ${sessionDate}.`}</div>`
-        : `<div class="table-responsive"><table class="data-table"><thead><tr><th>${isBn ? 'তারিখ · বার · সময়' : 'Date · Day · Time'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'বিক্রিত পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Total'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-center">${isBn ? 'পেমেন্ট অবস্থা' : 'Payment'}</th><th class="text-center">${isBn ? 'রসিদ' : 'Receipt'}</th></tr></thead><tbody>
+        : `<div class="table-responsive sales-card-wrap"><table class="data-table sales-card-table"><thead><tr><th>${isBn ? 'তারিখ · বার · সময়' : 'Date · Day · Time'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'বিক্রিত পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Total'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-center">${isBn ? 'পেমেন্ট অবস্থা' : 'Payment'}</th><th class="text-center">${isBn ? 'রসিদ' : 'Receipt'}</th></tr></thead><tbody>
           ${groupedSessionSales.slice(0, 25).map((group) => {
             const memoClick = group.saleIds.length > 1
               ? `showCombinedInvoiceModal('${esc(group.saleIds.join(','))}')`
               : `showInvoiceModal('${esc(group.saleIds[0])}')`;
             return `<tr style="vertical-align:top;">
-            <td class="nowrap-cell">${renderSaleDateMetaHtml(group.latestDate)}</td>
-            <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div><div style="font-weight:800">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
-            <td>${renderSaleProductChipsHtml(group.mergedItems)}</td>
-            <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800">${formatTaka(group.netPayable)}</td>
-            <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(group.profit)}</td>
-            <td class="text-center nowrap-cell"><div>${esc(group.paymentMethodLabel)}</div>${group.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.82rem; font-weight:800">${isBn ? 'বাকি:' : 'Due:'} ৳${group.dueAmount}</div>` : `<div style="color:var(--color-primary); font-size:0.78rem; font-weight:800">${isBn ? 'পরিশোধিত' : 'Paid'}</div>`}</td>
-            <td class="text-center nowrap-cell"><button type="button" class="btn btn-outline btn-sm" onclick="${memoClick}">👁️ ${isBn ? 'রসিদ' : 'Receipt'}</button></td>
+            <td class="nowrap-cell card-cell-meta" data-label="${isBn ? 'তারিখ ও সময়' : 'Date'}">${renderSaleDateMetaHtml(group.latestDate)}</td>
+            <td class="card-cell-customer" data-label="${isBn ? 'কাস্টমার' : 'Customer'}"><div style="display:flex; align-items:center; gap:9px; min-width:0;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div style="min-width:0;"><div style="font-weight:800">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
+            <td class="card-cell-items" data-label="${isBn ? 'পণ্য' : 'Items'}">${renderSaleProductChipsHtml(group.mergedItems)}</td>
+            <td class="text-right font-mono nowrap-cell tabular-nums card-cell-stat" data-label="${isBn ? 'মোট টাকা' : 'Total'}" style="font-weight:800">${formatTaka(group.netPayable)}</td>
+            <td class="text-right font-mono nowrap-cell tabular-nums card-cell-stat" data-label="${isBn ? 'লাভ' : 'Profit'}" style="font-weight:800; color:var(--color-primary)">${formatProfitValue(group.profit)}</td>
+            <td class="text-center nowrap-cell card-cell-stat" data-label="${isBn ? 'পেমেন্ট' : 'Payment'}"><div>${esc(group.paymentMethodLabel)}</div>${group.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.82rem; font-weight:800">${isBn ? 'বাকি:' : 'Due:'} ৳${group.dueAmount}</div>` : `<div style="color:var(--color-primary); font-size:0.78rem; font-weight:800">${isBn ? 'পরিশোধিত' : 'Paid'}</div>`}</td>
+            <td class="text-center nowrap-cell card-cell-action"><button type="button" class="btn btn-outline btn-sm" onclick="${memoClick}">👁️ ${isBn ? 'রসিদ' : 'Receipt'}</button></td>
           </tr>`;
           }).join('')}
         </tbody></table></div>`}
@@ -3126,7 +3216,7 @@ window.handlePosSubmit = async function(e) {
     paidAmount: paid,
     dueAmount: due,
     paymentMethod: state.posPaymentMethod,
-    date: getLocalDateTimeForDate(state.sessionDate),
+    date: getLocalDateTimeForDate(state.sessionDate, state.sessionTime),
     note: (state.posNote || '').trim(),
   };
 
@@ -3156,12 +3246,13 @@ window.handlePosSubmit = async function(e) {
       }
     }
 
-    state.sales.unshift(savedSale);
+    state.sales = sortSalesByDate([savedSale, ...state.sales.filter((s) => s.id !== savedSale.id)], 'desc');
     saveJsonStorage(STORAGE_KEYS.SALES, state.sales);
     state.cart = [];
     state.posDiscount = 0;
     state.posPaidAmount = '';
     state.posNote = '';
+    state.sessionTime = '';
 
     showToast(`${isBn ? 'বিক্রি সফলভাবে সংরক্ষিত হয়েছে!' : 'Sale confirmed!'}`, 'success');
     pendingInvoiceId = savedSale.id;
@@ -3329,20 +3420,40 @@ window.exportProductsCSV = function() {
 };
 
 // ----------------- 3. SALES HISTORY VIEW -----------------
-function renderHistory(container) {
-  const isBn = state.lang === 'bn';
+function getFilteredSortedHistorySales() {
   const todayKey = getLocalDateKey();
-  const getFilteredSales = () => state.sales.filter((s) => {
-    const q = state.salesSearchTerm.toLowerCase();
-    const mSearch = !q || s.customerName.toLowerCase().includes(q) || s.memoNo.toLowerCase().includes(q) || (s.customerPhone && s.customerPhone.includes(q));
-    const mDue = state.salesDueFilter === 'all' ? true : state.salesDueFilter === 'due_only' ? s.dueAmount > 0 : s.dueAmount === 0;
+  const q = String(state.salesSearchTerm || '').toLowerCase();
+  const order = state.salesSortOrder === 'asc' ? 'asc' : 'desc';
+  const matched = state.sales.filter((s) => {
+    const mSearch =
+      !q ||
+      String(s.customerName || '').toLowerCase().includes(q) ||
+      String(s.memoNo || '').toLowerCase().includes(q) ||
+      (s.customerPhone && String(s.customerPhone).includes(q)) ||
+      (s.items || []).some((it) => String(it.productName || '').toLowerCase().includes(q));
+    const mDue =
+      state.salesDueFilter === 'all'
+        ? true
+        : state.salesDueFilter === 'due_only'
+        ? s.dueAmount > 0
+        : s.dueAmount === 0;
     const sDate = extractSaleDateKey(s.date);
-    const mDate = state.salesDateMode === 'all' ? true : state.salesDateMode === 'today' ? sDate === todayKey : sDate === state.salesFilterDate;
+    const mDate =
+      state.salesDateMode === 'all'
+        ? true
+        : state.salesDateMode === 'today'
+        ? sDate === todayKey
+        : sDate === state.salesFilterDate;
     return mSearch && mDue && mDate;
   });
+  return sortSalesByDate(matched, order);
+}
 
-  const filtered = getFilteredSales();
-  const grouped = groupSalesByCustomer(filtered);
+function renderHistory(container) {
+  const isBn = state.lang === 'bn';
+  const sortOrder = state.salesSortOrder === 'asc' ? 'asc' : 'desc';
+  const filtered = getFilteredSortedHistorySales();
+  const grouped = groupSalesByCustomer(filtered, sortOrder);
   const totalRev = filtered.reduce((acc, s) => acc + s.netPayable, 0);
   const totalProf = filtered.reduce((acc, s) => acc + s.profit, 0);
   const totalDue = filtered.reduce((acc, s) => acc + s.dueAmount, 0);
@@ -3367,6 +3478,10 @@ function renderHistory(container) {
           <button type="button" class="chip ${state.salesDueFilter === 'all' ? 'active' : ''}" onclick="state.salesDueFilter='all'; render()">${isBn ? 'সব' : 'All'}</button>
           <button type="button" class="chip ${state.salesDueFilter === 'due_only' ? 'active' : ''}" onclick="state.salesDueFilter='due_only'; render()">${isBn ? 'বাকি' : 'Due'}</button>
           <button type="button" class="chip ${state.salesDueFilter === 'paid_only' ? 'active' : ''}" onclick="state.salesDueFilter='paid_only'; render()">${isBn ? 'পরিশোধিত' : 'Paid'}</button>
+          <select class="form-control history-sort-select" aria-label="${isBn ? 'তারিখ অনুযায়ী সাজানোর ক্রম' : 'Sort order'}" onchange="state.salesSortOrder=this.value==='asc'?'asc':'desc'; renderHistoryTableOnly();">
+            <option value="desc" ${sortOrder === 'desc' ? 'selected' : ''}>↕ ${isBn ? 'নতুন থেকে পুরনো' : 'Newest First'}</option>
+            <option value="asc" ${sortOrder === 'asc' ? 'selected' : ''}>↕ ${isBn ? 'পুরনো থেকে নতুন' : 'Oldest First'}</option>
+          </select>
           <button type="button" class="btn btn-outline" onclick="exportSalesCSV()">📥 CSV</button>
         </div>
       </div>
@@ -3377,9 +3492,11 @@ function renderHistory(container) {
 
 function buildHistoryTableHtml(filtered) {
   const isBn = state.lang === 'bn';
-  const grouped = groupSalesByCustomer(filtered);
-  return `<table class="data-table"><thead><tr><th>${isBn ? 'তারিখ · বার · সময়' : 'Date · Day · Time'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'বিক্রিত পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Amount'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'রসিদ' : 'Receipt'}</th></tr></thead><tbody>
+  const sortOrder = state.salesSortOrder === 'asc' ? 'asc' : 'desc';
+  const grouped = groupSalesByCustomer(filtered, sortOrder);
+  return `<div class="sales-card-wrap"><table class="data-table sales-card-table"><thead><tr><th>${isBn ? 'তারিখ · বার · সময়' : 'Date · Day · Time'}</th><th>${isBn ? 'কাস্টমার' : 'Customer'}</th><th>${isBn ? 'বিক্রিত পণ্য ও পরিমাণ' : 'Items'}</th><th class="text-right">${isBn ? 'মোট টাকা' : 'Amount'}</th><th class="text-right"><span class="profit-th-inline"><span>${isBn ? 'লাভ' : 'Profit'}</span>${renderProfitEyeBtn('sm')}</span></th><th class="text-right">${isBn ? 'রসিদ' : 'Receipt'}</th></tr></thead><tbody>
     ${grouped.length === 0 ? `<tr><td colspan="6" style="text-align:center; padding:32px; color:var(--color-text-muted)">${isBn ? 'নির্বাচিত ফিল্টারে কোনো বিক্রি পাওয়া যায়নি' : 'No matching sales'}</td></tr>` : grouped.map((group) => {
+      const displayDate = sortOrder === 'asc' ? group.earliestDate : group.latestDate;
       const memoClick = group.saleIds.length > 1
         ? `showCombinedInvoiceModal('${esc(group.saleIds.join(','))}')`
         : `showInvoiceModal('${esc(group.saleIds[0])}')`;
@@ -3387,32 +3504,29 @@ function buildHistoryTableHtml(filtered) {
         ? `revertSalesGroup('${esc(group.saleIds.join(','))}')`
         : `revertSaleRecord('${esc(group.saleIds[0])}')`;
       return `<tr style="vertical-align:top;">
-      <td class="nowrap-cell">${renderSaleDateMetaHtml(group.latestDate)}</td>
-      <td><div style="display:flex; align-items:center; gap:9px; min-width:140px;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div><div style="font-weight:800">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
-      <td>${renderSaleProductChipsHtml(group.mergedItems)}</td>
-      <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:800">
+      <td class="nowrap-cell card-cell-meta" data-label="${isBn ? 'তারিখ ও সময়' : 'Date'}">${renderSaleDateMetaHtml(displayDate)}</td>
+      <td class="card-cell-customer" data-label="${isBn ? 'কাস্টমার' : 'Customer'}"><div style="display:flex; align-items:center; gap:9px; min-width:0;">${renderAvatarSvg(null, 32, group.customerName, group.Image)}<div style="min-width:0;"><div style="font-weight:800">${esc(group.customerName)}</div>${group.customerPhone ? `<div class="font-mono" style="font-size:0.78rem; color:var(--color-text-subtle)">${esc(group.customerPhone)}</div>` : ''}</div></div></td>
+      <td class="card-cell-items" data-label="${isBn ? 'পণ্য' : 'Items'}">${renderSaleProductChipsHtml(group.mergedItems)}</td>
+      <td class="text-right font-mono nowrap-cell tabular-nums card-cell-stat" data-label="${isBn ? 'মোট টাকা' : 'Amount'}" style="font-weight:800">
         <div>${formatTaka(group.netPayable)}</div>
         ${group.dueAmount > 0 ? `<div style="color:var(--color-danger); font-size:0.78rem; font-weight:800">${isBn ? 'বাকি:' : 'Due:'} ৳${group.dueAmount}</div>` : `<div style="color:var(--color-primary); font-size:0.76rem; font-weight:800">${isBn ? 'পরিশোধিত' : 'Paid'}</div>`}
       </td>
-      <td class="text-right font-mono nowrap-cell tabular-nums" style="font-weight:700; color:var(--color-primary)">${formatProfitValue(group.profit)}</td>
-      <td class="text-right nowrap-cell">
-        <div style="display:inline-flex; align-items:center; justify-content:flex-end; gap:6px;">
+      <td class="text-right font-mono nowrap-cell tabular-nums card-cell-stat" data-label="${isBn ? 'লাভ' : 'Profit'}" style="font-weight:700; color:var(--color-primary)">${formatProfitValue(group.profit)}</td>
+      <td class="text-right nowrap-cell card-cell-action">
+        <div style="display:inline-flex; align-items:center; justify-content:flex-end; gap:6px; width:100%;">
           <button type="button" class="btn btn-outline btn-sm" onclick="${memoClick}">👁️ ${isBn ? 'রসিদ' : 'Receipt'}</button>
           ${isSupervisorUser() ? `<button type="button" class="btn btn-outline btn-sm" style="color:var(--color-danger)" onclick="${deleteClick}">🗑️</button>` : ''}
         </div>
       </td>
     </tr>`;
     }).join('')}
-  </tbody></table>`;
+  </tbody></table></div>`;
 }
 
 window.renderHistoryTableOnly = function() {
   const wrap = document.getElementById('history-table-wrap');
   if (!wrap) return;
-  const todayKey = getLocalDateKey();
-  const q = state.salesSearchTerm.toLowerCase();
-  const filtered = state.sales.filter((s) => (!q || s.customerName.toLowerCase().includes(q) || s.memoNo.toLowerCase().includes(q) || (s.customerPhone && s.customerPhone.includes(q)) || (s.items || []).some((it) => String(it.productName || '').toLowerCase().includes(q))) && (state.salesDueFilter === 'all' ? true : state.salesDueFilter === 'due_only' ? s.dueAmount > 0 : s.dueAmount === 0) && (state.salesDateMode === 'all' ? true : state.salesDateMode === 'today' ? extractSaleDateKey(s.date) === todayKey : extractSaleDateKey(s.date) === state.salesFilterDate));
-  wrap.innerHTML = buildHistoryTableHtml(filtered);
+  wrap.innerHTML = buildHistoryTableHtml(getFilteredSortedHistorySales());
 };
 
 window.revertSaleRecord = async function(saleId) {
@@ -4067,7 +4181,10 @@ function renderAnalytics(container) {
   };
 
   if (mode === 'daily') {
-    const dailySales = state.sales.filter((s) => extractSaleDateKey(s.date) === state.analyticsDailyDate);
+    const dailySales = sortSalesByDate(
+      state.sales.filter((s) => extractSaleDateKey(s.date) === state.analyticsDailyDate),
+      'desc'
+    );
     const ds = summarizeSales(dailySales);
     bodyHtml = `
       <div class="panel">
@@ -4163,14 +4280,17 @@ function renderAnalytics(container) {
     if (!state.analyticsCustomerName) state.analyticsCustomerName = ALL_CUSTOMERS_VALUE;
     const isAll = state.analyticsCustomerName === ALL_CUSTOMERS_VALUE;
     const displayLabel = isAll ? (isBn ? 'সকল গ্রাহক (সম্মিলিত)' : 'All Customers') : state.analyticsCustomerName;
-    const custSales = state.sales.filter((s) => {
-      if (!isAll && s.customerName !== state.analyticsCustomerName) return false;
-      const dk = extractSaleDateKey(s.date);
-      if (state.analyticsCustRange === 'specific') return dk === state.analyticsCustDate;
-      if (state.analyticsCustRange === '7d') return isDateWithinLastDays(dk, 7);
-      if (state.analyticsCustRange === '30d') return isDateWithinLastDays(dk, 30);
-      return true;
-    });
+    const custSales = sortSalesByDate(
+      state.sales.filter((s) => {
+        if (!isAll && s.customerName !== state.analyticsCustomerName) return false;
+        const dk = extractSaleDateKey(s.date);
+        if (state.analyticsCustRange === 'specific') return dk === state.analyticsCustDate;
+        if (state.analyticsCustRange === '7d') return isDateWithinLastDays(dk, 7);
+        if (state.analyticsCustRange === '30d') return isDateWithinLastDays(dk, 30);
+        return true;
+      }),
+      'desc'
+    );
     const cs = summarizeSales(custSales);
 
     bodyHtml = `
